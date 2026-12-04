@@ -503,12 +503,18 @@ class Transcriber:
         # As faster-whisper encodes a prompt: a leading space, no special tokens.
         return len(self.model.hf_tokenizer.encode(" " + text.strip(), add_special_tokens=False).ids)
 
-    def transcribe_partial(self, audio: np.ndarray, lang: str, prompt: str = "", state=None) -> str:
+    def transcribe_partial(self, audio: np.ndarray, lang: str, prompt: str = "", state=None, context: str = "") -> str:
         """Fast greedy pass over a segment still being spoken; the final pass redoes it properly.
-        `state` (an alignatt.StreamState, kept per segment) is only used by the AlignAtt engine."""
+        `state` (an alignatt.StreamState, kept per segment) is only used by the AlignAtt engine.
+        `context`: the text recognized just before, in `lang` (the caller checks), given to Whisper
+        as the final pass gives it (see transcribe), so the live words are decoded with the same
+        spelling and vocabulary as the final text that replaces them."""
         if self.engine:
+            if context:
+                return self.engine.transcribe_partial(audio, lang, prompt, state, context)
             return self.engine.transcribe_partial(audio, lang, prompt, state)
-        initial_prompt = fit_prompt(self.count_tokens, prompt) if prompt else ""
+        context = context.strip()
+        initial_prompt = fit_prompt(self.count_tokens, prompt, context) if prompt or context else ""
         segments, _ = self.model.transcribe(
             audio,
             language=lang,
@@ -521,6 +527,8 @@ class Transcriber:
         )
         # Same checks as the final pass: a hallucination must not be shown (and translated) live.
         text = clean_text(" ".join(s.text.strip() for s in segments if s.text.strip() and not unreliable(s)), prompt)
+        if context and echoes_context(text, context):
+            text = ""
         # Whisper ends cut-off audio with "..." or "."; dropping it keeps the last word stable on screen.
         return re.sub(r"[.…]+$", "", text).strip()
 

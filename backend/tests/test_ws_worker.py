@@ -226,3 +226,32 @@ def test_the_final_pass_gets_the_language_its_partials_detected():
 )
 def test_no_language_hint_when_it_may_not_be_this_audios(items, kw):
     assert hint_for(items, **kw) is None
+
+
+def context_for(seg_start_frame, **kw):
+    from types import SimpleNamespace
+
+    s = SimpleNamespace(use_context=True, ctx_text="Prima frase.", ctx_lang="it", ctx_run=1, ctx_end=10.0, run=1,
+                        bases={1: 0}, seg=SimpleNamespace(seg_start_frame=seg_start_frame))
+    for k, v in kw.items():
+        setattr(s, k, v)
+    return server.AudioSession.partial_context(s)
+
+
+def test_partials_get_the_context_their_final_will_get():
+    frame = 12.0 * 16000 / server.FRAME  # the segment starts at 12 s, 2 s after the last final ended
+    assert context_for(frame) == ("Prima frase.", "it")
+
+
+@pytest.mark.parametrize(
+    "start_s, kw",
+    [
+        (30.0, {}),  # too long after the last final
+        (9.0, {}),  # starts before the last final's audio ended (it is still being answered)
+        (12.0, {"use_context": False}),
+        (12.0, {"ctx_run": 0}),  # the context is from an earlier run
+        (12.0, {"ctx_text": ""}),
+    ],
+)
+def test_no_partial_context_when_the_final_would_get_none(start_s, kw):
+    assert context_for(start_s * 16000 / server.FRAME, **kw) == ("", "")

@@ -273,18 +273,22 @@ class AlignAttModel:
         feats, _ = self.encode(audio)
         return self.detect(feats, among)
 
-    def transcribe_partial(self, audio: np.ndarray, lang: str, prompt: str = "", state: StreamState | None = None) -> str:
+    def transcribe_partial(
+        self, audio: np.ndarray, lang: str, prompt: str = "", state: StreamState | None = None, context: str = ""
+    ) -> str:
         """The words of a segment still being spoken that are certain by now: those in `state`
-        (shown before) plus the new ones. Without a state, just this update's certain words."""
+        (shown before) plus the new ones. Without a state, just this update's certain words.
+        `context`: the text recognized just before, in `lang`, as in asr.Transcriber.transcribe_partial."""
         state = state if state is not None else StreamState()
         if state.lang != lang:
             state.lang, state.tokens, state.ends = lang, [], []
         tok = self.tokenizer(lang)
-        initial = fit_prompt(self.count_tokens, prompt) if prompt else ""
+        context = context.strip()
+        initial = fit_prompt(self.count_tokens, prompt, context) if prompt or context else ""
         feats, frames = self.encode(audio)
         new, where, stats = self.decode(feats, frames, lang, initial, state.tokens, is_last=False)
         new, where = self.drop_last_word(tok, new, where)
-        if new and self._acceptable(tok, state.tokens, new, stats, prompt):
+        if new and self._acceptable(tok, state.tokens, new, stats, prompt, context):
             state.tokens = state.tokens + new
             # Kept non-decreasing: a word can't end before the words shown ahead of it.
             last = state.ends[-1] if state.ends else 0
@@ -294,12 +298,15 @@ class AlignAttModel:
         return clean_text(tok.decode(state.tokens), prompt) if state.tokens else ""
 
     @staticmethod
-    def _acceptable(tok, shown: list[int], new: list[int], stats, prompt: str) -> bool:
+    def _acceptable(tok, shown: list[int], new: list[int], stats, prompt: str, context: str = "") -> bool:
         """Whether new words may be shown (and then forced into the final text): not the start of
-        a hallucination, a repeat loop, or a very unsure guess."""
+        a hallucination, a repeat loop, a very unsure guess, or a recital of the end of `context`
+        (the previous sentence, see transcribe_partial)."""
         if unreliable(stats) or (not shown and stats.no_speech_prob > 0.5):
             return False
         text = " ".join(tok.decode(shown + new).split())
+        if context and echoes_context(text, context):
+            return False
         return bool(text) and clean_text(text, prompt) == collapse_repeats(text) == text
 
     def transcribe(

@@ -45,15 +45,17 @@ class FakeModel:
         self.dropped = list(dropped)
         self.detections = 0
         self.partials = []  # (samples, language) of each call
+        self.partial_contexts = []  # the context of each partial
         self.finals = []  # the arguments of each call
 
     def pick_language(self, audio, among=None):
         self.detections += 1
         return "it", 0.9
 
-    def transcribe_partial(self, audio, lang, prompt=""):
+    def transcribe_partial(self, audio, lang, prompt="", context=""):
         self.clock.t += self.partial_cost
         self.partials.append((len(audio), lang))
+        self.partial_contexts.append(context)
         return self.partial_texts[min(len(self.partials), len(self.partial_texts)) - 1]
 
     def transcribe(self, audio, language="it_en", prompt="", context="", context_lang="", *, dropped=None,
@@ -183,10 +185,14 @@ def test_the_previous_text_is_the_context_of_the_next_segment():
     run(probs, model, clock, prompt="Lezione di economia. PIL")
     assert [(f["context"], f["context_lang"]) for f in model.finals] == [("", ""), ("Prima frase.", "it")]
     assert {f["prompt"] for f in model.finals} == {"Lezione di economia. PIL"}
+    # The second segment's partials get the context its final pass gets, the first's none.
+    assert model.partial_contexts[0] == ""
+    assert model.partial_contexts[-1] == "Prima frase."
 
     model = FakeModel(clock, final_texts=("Prima frase.", "Seconda frase."))
     run(probs, model, clock, context=False)
     assert [f["context"] for f in model.finals] == ["", ""]
+    assert set(model.partial_contexts) == {""}
 
 
 def test_the_language_of_partials_is_detected_until_enough_audio():
@@ -210,9 +216,9 @@ class FakeAlignAtt(FakeModel):
         super().__init__(clock)
         self.partial_states, self.final_states = [], []
 
-    def transcribe_partial(self, audio, lang, prompt="", state=None):
+    def transcribe_partial(self, audio, lang, prompt="", state=None, context=""):
         self.partial_states.append(state)
-        return super().transcribe_partial(audio, lang, prompt)
+        return super().transcribe_partial(audio, lang, prompt, context)
 
     def transcribe(self, audio, language="it_en", prompt="", context="", context_lang="", state=None, *, dropped=None,
                    lang_hint=None):

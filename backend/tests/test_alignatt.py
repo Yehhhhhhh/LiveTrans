@@ -66,6 +66,14 @@ def test_unsure_or_hallucinated_words_are_not_shown():
     assert not AlignAttModel._acceptable(tok, [], [6, 6, 6], Stats(), "")
 
 
+def test_a_recital_of_the_previous_sentence_is_not_shown():
+    tok = TextTok([" the", " end", " of", " the", " lesson", " Next"])
+    context = "And this brings us to the end of the lesson."
+    assert not AlignAttModel._acceptable(tok, [], [0, 1, 2, 3, 4], Stats(), "", context)
+    assert AlignAttModel._acceptable(tok, [], [0, 1, 2, 3, 4], Stats(), "")  # no context: speech
+    assert AlignAttModel._acceptable(tok, [], [5, 0, 1], Stats(), "", context)
+
+
 class SpeechThenEnd:
     """First audio message: speech in progress (a partial is due). Second: the segment ends."""
 
