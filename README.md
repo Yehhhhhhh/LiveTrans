@@ -276,18 +276,21 @@ start.bat              启动后端，就绪后打开页面
 
 ## 持续集成（GitHub Actions）
 
-Pull Request 上有两个工作流：CI 在每次创建或更新时都运行；Codex PR Review 只在创建时自动运行一次，之后手动触发。
+Pull Request 上只有 CI 工作流会运行，每次创建或更新 PR 时都运行。PR 审查不在 GitHub 上做，见下方「PR 审查」。
 
 - **CI**（`.github/workflows/ci.yml`）
   - Lint：`python .github/scripts/lint.py` —— Python 语法、前端 JS 语法（`node --check`）、前端单元测试（`node --test`）、`.bat` 必须是纯 ASCII + CRLF。
   - Build & Test（Windows、Python 3.12）：按 install.bat 的方式安装依赖，检查 `import server`，有 `backend/tests` 时运行 pytest。
   - 项目没有配置类型检查器，所以不做 Type Check。
   - `CI result` 汇总上面所有任务，分支保护只需把它设为必需检查。
-- **Codex PR Review**（`.github/workflows/codex-review.yml`）：用 OpenAI Codex 只读审查 PR 的改动，结果发在 PR 评论里（始终更新同一条评论）。
-  - PR **创建时**自动审查一次；之后的推送（包括 Claude Code / Codex 的推送）只跑 CI，不再自动审查，避免“推送 → 审查 → 修改 → 推送”无限循环。
-  - 需要重新审查时：Actions → Codex PR Review → Run workflow，填 PR 编号。会审查该 PR 最新的提交，并逐条核对上一次审查的问题是否已修复。
-  - 没有阻止合并的问题时，结论为 `NO_BLOCKING_ISSUES`。审查要求在 `.github/codex/review-prompt.md`，以目标分支上的版本为准。
-  - 来自 fork 的 PR 不审查。需要仓库 Secret `OPENAI_API_KEY`。
+- **Codex PR Review**（`.github/workflows/codex-review.yml`）：已于 2026-11-28 停用，不会自动运行，也不要手动触发。
+
+### PR 审查
+
+开 PR 后在本机审查，按改动的风险选审查者：普通改动用本机 Codex CLI，高风险改动（核心逻辑、数据迁移、并发、凭证或安全相关）合并前交给 Antigravity（Gemini Neon）。
+
+- Codex CLI 审查用的提示词是 `.github/codex/review-prompt.md`，以 `origin/main` 上的版本为准。没有阻止合并的问题时，结论为 `NO_BLOCKING_ISSUES`。
+- 审查意见要先核实再处理；同一个 PR 最多重新审查 2 轮。完整规则见 [AGENTS.md](AGENTS.md)。
 
 本地跑与 CI 相同的检查（提交前 Claude Code / Codex 也用这两条）：
 
