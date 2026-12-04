@@ -199,45 +199,6 @@ FINAL_TEMPERATURES = (0.0, 0.2, 0.4)
 # detecting again costs a whole extra pass of the encoder, the larger part of a final's time.
 LANG_REUSE_MIN_PROB = 0.9
 
-# Audio conditioning before Whisper (condition_audio). The VAD has its own level control
-# (vad.SegmenterParams.agc_*), but Whisper used to get the raw capture: a lecturer far from the
-# microphone reaches it at a small fraction of the level it was trained on, under the room's
-# low-frequency rumble (ventilation, projector fans, traffic).
-SR = 16000
-HIGHPASS_HZ = 80.0  # below the lowest voice fundamentals; only rumble lives there
-HIGHPASS_RAMP_HZ = 40.0  # a smooth edge, so the filter doesn't ring
-TARGET_RMS = 0.06  # about -24 dBFS: the level of close, clear speech
-MAX_GAIN = 10.0  # quiet speech is raised up to 20 dB; louder audio is never turned down
-PEAK_LIMIT = 0.95  # the gain stops where the loudest sample would clip
-LEVEL_FRAME = 512  # 32 ms frames for measuring the speech level
-SILENT_RMS = 1e-4  # a segment this quiet has nothing to raise
-
-
-def condition_audio(audio: np.ndarray) -> np.ndarray:
-    """The segment as Whisper should hear it: rumble below HIGHPASS_HZ removed, and quiet speech
-    raised toward TARGET_RMS. The level is measured on the louder half of the 32 ms frames, so
-    the pauses between words don't count as quietness. Loud audio keeps its level."""
-    x = np.asarray(audio, dtype=np.float32)
-    if len(x) < LEVEL_FRAME:
-        return x
-    spec = np.fft.rfft(x)
-    freqs = np.fft.rfftfreq(len(x), 1 / SR)
-    lo = HIGHPASS_HZ - HIGHPASS_RAMP_HZ
-    ramp = np.clip((freqs - lo) / HIGHPASS_RAMP_HZ, 0.0, 1.0)
-    spec *= 0.5 - 0.5 * np.cos(np.pi * ramp)  # raised-cosine edge from lo to HIGHPASS_HZ
-    x = np.fft.irfft(spec, n=len(x)).astype(np.float32)
-    n = len(x) // LEVEL_FRAME
-    frames = x[: n * LEVEL_FRAME].reshape(n, LEVEL_FRAME)
-    rms = np.sqrt(np.mean(frames * frames, axis=1))
-    loud = rms[rms >= np.median(rms)]
-    level = float(np.sqrt(np.mean(loud * loud)))
-    if level < SILENT_RMS:
-        return x
-    peak = float(np.max(np.abs(x))) or 1.0
-    gain = min(MAX_GAIN, TARGET_RMS / level, PEAK_LIMIT / peak)
-    return x * gain if gain > 1.0 else x
-
-
 # faster-whisper keeps only the last 223 tokens of a prompt (half of Whisper's 448-token window,
 # see WhisperModel.get_prompt) and silently drops what comes before; stay a little under that.
 PROMPT_TOKENS = 215
@@ -525,10 +486,6 @@ class Transcriber:
     def pick_language(self, audio: np.ndarray, among: tuple[str, ...] | None = LANGS) -> tuple[str, float]:
         """Most likely language of the audio, restricted to `among` (None = any), and its
         probability relative to those candidates."""
-        return self._pick_language(condition_audio(audio), among)
-
-    def _pick_language(self, audio: np.ndarray, among: tuple[str, ...] | None) -> tuple[str, float]:
-        """pick_language on audio already conditioned (condition_audio)."""
         if self.engine:
             return self.engine.pick_language(audio, among)
         _, _, probs = self.model.detect_language(audio)
@@ -552,7 +509,6 @@ class Transcriber:
         `context`: the text recognized just before, in `lang` (the caller checks), given to Whisper
         as the final pass gives it (see transcribe), so the live words are decoded with the same
         spelling and vocabulary as the final text that replaces them."""
-        audio = condition_audio(audio)
         if self.engine:
             if context:
                 return self.engine.transcribe_partial(audio, lang, prompt, state, context)
@@ -597,17 +553,16 @@ class Transcriber:
         probability) the live partials detected for this audio; used instead of detecting again
         when it is one this mode can choose and at least LANG_REUSE_MIN_PROB sure (the AlignAtt
         engine needs no hint: it detects on the encoding it decodes from)."""
-        t0 = time.time()
-        audio = condition_audio(audio)
         if self.engine:
             return self.engine.transcribe(audio, language, prompt, context, context_lang, state, dropped=dropped)
+        t0 = time.time()
         mode = normalize_language(language) or IT_EN
         if is_fixed(mode):
             lang, lang_prob = mode, 1.0
         elif reusable_hint(lang_hint, mode):
             lang, lang_prob = lang_hint
         else:
-            lang, lang_prob = self._pick_language(audio, detect_among(mode))
+            lang, lang_prob = self.pick_language(audio, detect_among(mode))
         if context_lang != lang:
             context = ""
         initial_prompt = fit_prompt(self.count_tokens, prompt, context) if prompt or context else ""
