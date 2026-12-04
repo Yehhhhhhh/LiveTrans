@@ -95,3 +95,61 @@ def test_partial_drops_what_the_final_pass_would_reject():
     tr = Transcriber()
     tr.model = Model()
     assert tr.transcribe_partial(np.zeros(16000, np.float32), "it") == "Allora cominciamo"
+
+
+class CountingModel(FakeModel):
+    def __init__(self):
+        super().__init__()
+        self.detections = 0
+
+    def detect_language(self, audio):
+        self.detections += 1
+        return super().detect_language(audio)
+
+
+@pytest.fixture
+def counted():
+    tr = Transcriber()
+    tr.model = CountingModel()
+    tr.status = "ready"
+    return tr
+
+
+def test_a_sure_hint_from_the_partials_skips_detecting_again(counted):
+    """Detecting is a whole extra pass of the encoder: the final reuses what the partials found."""
+    res = counted.transcribe(AUDIO, "it_en", lang_hint=("en", 0.97))
+    assert counted.model.detections == 0
+    assert counted.model.calls[-1]["language"] == "en"
+    assert (res["lang"], res["lang_prob"]) == ("en", 0.97)
+
+
+@pytest.mark.parametrize(
+    "setting, hint",
+    [
+        ("it_en", ("en", 0.6)),  # not sure enough
+        ("it_en", ("fr", 0.99)),  # not one this mode chooses between
+        ("it_en", ("", 0.99)),
+        ("any", ("fr", 0.5)),
+    ],
+)
+def test_an_unusable_hint_is_ignored(counted, setting, hint):
+    counted.transcribe(AUDIO, setting, lang_hint=hint)
+    assert counted.model.detections == 1
+
+
+def test_any_mode_reuses_any_language(counted):
+    counted.transcribe(AUDIO, "any", lang_hint=("de", 0.95))
+    assert counted.model.detections == 0
+    assert counted.model.calls[-1]["language"] == "de"
+
+
+def test_a_fixed_language_ignores_the_hint(counted):
+    res = counted.transcribe(AUDIO, "it", lang_hint=("en", 0.99))
+    assert counted.model.detections == 0
+    assert res["lang"] == "it"
+
+
+def test_the_final_pass_caps_the_temperature_fallback(t):
+    """faster-whisper's default goes up to 1.0 in six steps: on unclear audio that is six decodes."""
+    t.transcribe(AUDIO, "it")
+    assert t.model.calls[-1]["temperature"] == [0.0, 0.2, 0.4]

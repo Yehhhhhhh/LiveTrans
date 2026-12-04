@@ -127,7 +127,7 @@ class Replay:
         self.closed: dict[int, float] = {}  # segment index -> when the VAD closed it
         self.gone: dict[int, float] = {}  # segment index -> when the VAD dropped it as noise
         self.last_frame = 0  # AudioSession.partial_frame and its cached partial language
-        self.lang_index, self.lang = 0, ""
+        self.lang_index, self.lang, self.lang_prob = 0, "", 0.0
         self.states: dict[int, StreamState] = {}  # AlignAtt: what the partials showed (server: shown)
         self.ctx = {"text": "", "lang": "", "end": 0.0}
         self.partials: list[Partial] = []
@@ -179,8 +179,11 @@ class Replay:
         if self.alignatt:  # a merged batch is decoded afresh
             args.append(states[0] if len(items) == 1 else None)
         dropped: list[tuple[str, str]] = []
+        kwargs = {}
+        if len(items) == 1 and self.lang_index == items[0].index and self.lang:  # server.lang_hint
+            kwargs["lang_hint"] = (self.lang, self.lang_prob)
         t0 = self.timer()
-        res = self.tr.transcribe(*args, dropped=dropped)
+        res = self.tr.transcribe(*args, dropped=dropped, **kwargs)
         done = began + self.timer() - t0
         end = item.start + server.span_s(items)
         if res["text"]:
@@ -219,9 +222,9 @@ class Replay:
             if self.lang_index == index:
                 lang = self.lang
             else:
-                lang, _ = self.tr.pick_language(audio, detect_among(lang))
+                lang, prob = self.tr.pick_language(audio, detect_among(lang))
                 if len(audio) >= server.PARTIAL_LANG_LOCK_S * SR:
-                    self.lang_index, self.lang = index, lang
+                    self.lang_index, self.lang, self.lang_prob = index, lang, prob
         if self.alignatt:
             state = self.states.setdefault(index, StreamState())
             return self.tr.transcribe_partial(audio, lang, self.prompt, state)

@@ -56,9 +56,11 @@ class FakeModel:
         self.partials.append((len(audio), lang))
         return self.partial_texts[min(len(self.partials), len(self.partial_texts)) - 1]
 
-    def transcribe(self, audio, language="it_en", prompt="", context="", context_lang="", *, dropped=None):
+    def transcribe(self, audio, language="it_en", prompt="", context="", context_lang="", *, dropped=None,
+                   lang_hint=None):
         self.clock.t += self.final_cost
-        self.finals.append({"samples": len(audio), "prompt": prompt, "context": context, "context_lang": context_lang})
+        self.finals.append({"samples": len(audio), "prompt": prompt, "context": context, "context_lang": context_lang,
+                            "lang_hint": lang_hint})
         dropped.extend(self.dropped)
         text = self.final_texts[min(len(self.finals), len(self.final_texts)) - 1]
         return {"lang": "it", "lang_prob": 1.0, "text": text, "asr_ms": 1}
@@ -194,6 +196,8 @@ def test_the_language_of_partials_is_detected_until_enough_audio():
     # Detected for the partials on 0.8 s, 1.47 s and 2.08 s of audio; from 2 s on it is kept.
     assert model.detections == 3
     assert {lang for _, lang in model.partials} == {"it"}
+    # The final pass is handed the language the partials settled on (server.lang_hint).
+    assert [f["lang_hint"] for f in model.finals] == [("it", 0.9)]
     model = FakeModel(clock)
     run(SPEECH, model, clock, language="it")
     assert model.detections == 0
@@ -210,7 +214,8 @@ class FakeAlignAtt(FakeModel):
         self.partial_states.append(state)
         return super().transcribe_partial(audio, lang, prompt)
 
-    def transcribe(self, audio, language="it_en", prompt="", context="", context_lang="", state=None, *, dropped=None):
+    def transcribe(self, audio, language="it_en", prompt="", context="", context_lang="", state=None, *, dropped=None,
+                   lang_hint=None):
         self.final_states.append(state)
         return super().transcribe(audio, language, prompt, context, context_lang, dropped=dropped)
 

@@ -189,6 +189,16 @@ def note_dropped(dropped: list | None, text: str, why: str) -> None:
         dropped.append((text, why))
 
 
+# The final pass's temperature fallback. faster-whisper's default goes up to 1.0 in six steps, each
+# sampled best_of times: on audio it can't make out, a single segment is decoded six times over,
+# a delay spike, and what the high temperatures produce is mostly thrown away by unreliable().
+FINAL_TEMPERATURES = (0.0, 0.2, 0.4)
+
+# A language the live partials already detected for a segment (on at least
+# server.PARTIAL_LANG_LOCK_S of its audio) is reused by its final pass when it was this sure:
+# detecting again costs a whole extra pass of the encoder, the larger part of a final's time.
+LANG_REUSE_MIN_PROB = 0.9
+
 # faster-whisper keeps only the last 223 tokens of a prompt (half of Whisper's 448-token window,
 # see WhisperModel.get_prompt) and silently drops what comes before; stay a little under that.
 PROMPT_TOKENS = 215
@@ -234,6 +244,16 @@ def fit_prompt(count, prompt: str, context: str = "") -> str:
         kept.append(term)
     text = head + (", ".join(kept) + "." if kept else "")
     return f"{text.rstrip()} {context}".strip() if context else text
+
+
+def reusable_hint(hint: tuple[str, float] | None, mode: str) -> bool:
+    """Whether a language the partials detected (see Transcriber.transcribe) can stand in for
+    detecting it again under the recognition-language `mode` (not a fixed one)."""
+    if not hint:
+        return False
+    lang, prob = hint
+    among = detect_among(mode)
+    return bool(lang) and (among is None or lang in among) and prob >= LANG_REUSE_MIN_PROB
 
 
 def echoes_context(text: str, context: str) -> bool:
@@ -514,19 +534,25 @@ class Transcriber:
         state=None,
         *,
         dropped: list | None = None,
+        lang_hint: tuple[str, float] | None = None,
     ) -> dict:
         """`context` is the text recognized just before this audio, in `context_lang`. It is given
         to Whisper as the transcript so far (see fit_prompt), but only when this audio is in the
         same language: text in another language pulls the decoding toward that language.
         `state`: the segment's live state, see transcribe_partial. `dropped`, when given, collects
         what the hallucination checks threw away, as (decoded text, reason) pairs (see
-        clean_text_why, unreliable_why; tools/replay.py reports them)."""
+        clean_text_why, unreliable_why; tools/replay.py reports them). `lang_hint`: (language,
+        probability) the live partials detected for this audio; used instead of detecting again
+        when it is one this mode can choose and at least LANG_REUSE_MIN_PROB sure (the AlignAtt
+        engine needs no hint: it detects on the encoding it decodes from)."""
         if self.engine:
             return self.engine.transcribe(audio, language, prompt, context, context_lang, state, dropped=dropped)
         t0 = time.time()
         mode = normalize_language(language) or IT_EN
         if is_fixed(mode):
             lang, lang_prob = mode, 1.0
+        elif reusable_hint(lang_hint, mode):
+            lang, lang_prob = lang_hint
         else:
             lang, lang_prob = self.pick_language(audio, detect_among(mode))
         if context_lang != lang:
@@ -536,6 +562,7 @@ class Transcriber:
             audio,
             language=lang,
             beam_size=5,
+            temperature=list(FINAL_TEMPERATURES),
             vad_filter=False,
             condition_on_previous_text=False,
             without_timestamps=True,
