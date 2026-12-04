@@ -197,3 +197,32 @@ def test_partial_of_a_dropped_segment_is_not_sent_after_the_drop(fake, monkeypat
         sock.send_bytes(b"\0" * 3200)
         seen += read_until(sock, lambda m: m["type"] == "segment")
         assert not [m for m in seen if m["type"] == "partial"]
+
+
+def hint_for(items, run=1, index=3, lang="en", prob=0.95):
+    import threading
+    from types import SimpleNamespace
+
+    s = SimpleNamespace(run=run, lang_lock=threading.Lock(), detected_index=index, detected_lang=lang, detected_prob=prob)
+    return server.AudioSession.lang_hint(s, items)
+
+
+def seg(index, run=1):
+    return Segment(start=0.0, audio=np.zeros(16000, np.float32), index=index, run=run)
+
+
+def test_the_final_pass_gets_the_language_its_partials_detected():
+    assert hint_for([seg(3)]) == ("en", 0.95)
+
+
+@pytest.mark.parametrize(
+    "items, kw",
+    [
+        ([seg(4)], {}),  # detected for another segment
+        ([seg(3, run=0)], {}),  # the same index in an older run
+        ([seg(3), seg(4)], {}),  # merged: the partials never saw this audio together
+        ([seg(3)], {"lang": ""}),  # nothing detected (yet, or the mode changed)
+    ],
+)
+def test_no_language_hint_when_it_may_not_be_this_audios(items, kw):
+    assert hint_for(items, **kw) is None

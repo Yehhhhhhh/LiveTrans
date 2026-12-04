@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import gc
 import json
 import logging
@@ -554,8 +555,11 @@ class AudioSession:
         # that started under an older mode (it runs in a worker thread) neither caches the
         # language it detected nor shows its text. lang_lock keeps the mode, its generation and
         # the cache consistent across threads.
+        # detected_prob: how sure that detection was; the segment's final pass reuses a sure one
+        # (asr.Transcriber.transcribe, lang_hint).
         self.detected_index = 0
         self.detected_lang = ""
+        self.detected_prob = 0.0
         self.mode_gen = 0
         self.lang_lock = threading.Lock()
 
@@ -648,7 +652,7 @@ class AudioSession:
             with self.lang_lock:
                 self.language = mode
                 self.mode_gen += 1
-                self.detected_index, self.detected_lang = 0, ""
+                self.detected_index, self.detected_lang, self.detected_prob = 0, "", 0.0
             self.ctx_text, self.ctx_lang = "", ""
         if "partial" in asr:
             self.use_partials = bool(asr["partial"])
@@ -692,7 +696,7 @@ class AudioSession:
         self.gone.clear()
         self.shown.clear()
         self.partial_frame = self.final_sent = self.detected_index = 0
-        self.detected_lang = ""
+        self.detected_lang, self.detected_prob = "", 0.0
         self.ctx_text, self.ctx_lang = "", ""
         self.bases[self.run] = max(0, int(data.get("offset") or 0)) if resume else 0
         if old != self.run and old in self.streams:
@@ -923,10 +927,12 @@ class AudioSession:
         if alignatt_on():
             # A merged batch is decoded afresh: its partials' words belong to one part of it.
             args.append(states[0] if len(items) == 1 else None)
+        hint = self.lang_hint(items)
+        kwargs = {"lang_hint": hint} if hint else {}
         for attempt in range(1, TRANSCRIBE_ATTEMPTS + 1):
             try:
                 async with gpu_lock:
-                    res = await to_thread_to_end(transcriber.transcribe, *args)
+                    res = await to_thread_to_end(functools.partial(transcriber.transcribe, *args, **kwargs))
                 break
             except Exception as e:  # noqa: BLE001
                 log.exception("Transcription failed (attempt %d of %d)", attempt, TRANSCRIBE_ATTEMPTS)
@@ -965,6 +971,17 @@ class AudioSession:
             f" merged {len(items)}" if len(items) > 1 else "", res["text"],
         )
         await self.ws.send_json(res)
+
+    def lang_hint(self, items: list[Segment]) -> tuple[str, float] | None:
+        """The language the partials detected for this batch's audio, if they did: only for a
+        single segment of the current run (a merged batch spans segments the partials never saw
+        together). The cache is cleared when the language mode changes (on_config)."""
+        if len(items) != 1 or items[0].run != self.run:
+            return None
+        with self.lang_lock:
+            if self.detected_index == items[0].index and self.detected_lang:
+                return self.detected_lang, self.detected_prob
+        return None
 
     def answered(self, items: list[Segment]) -> None:
         for it in items:
@@ -1016,11 +1033,11 @@ class AudioSession:
             if cached:
                 lang = cached
             else:
-                lang, _ = transcriber.pick_language(audio, detect_among(lang))
+                lang, prob = transcriber.pick_language(audio, detect_among(lang))
                 if len(audio) >= PARTIAL_LANG_LOCK_S * 16000:
                     with self.lang_lock:
                         if self.mode_gen == gen:
-                            self.detected_index, self.detected_lang = index, lang
+                            self.detected_index, self.detected_lang, self.detected_prob = index, lang, prob
         if alignatt_on():
             state = self.shown.setdefault((started_in, index), alignatt.StreamState())
             text = transcriber.transcribe_partial(audio, lang, self.prompt, state)
