@@ -273,14 +273,18 @@ class AlignAttModel:
         feats, _ = self.encode(audio)
         return self.detect(feats, among)
 
-    def transcribe_partial(self, audio: np.ndarray, lang: str, prompt: str = "", state: StreamState | None = None) -> str:
+    def transcribe_partial(
+        self, audio: np.ndarray, lang: str, prompt: str = "", state: StreamState | None = None, context: str = ""
+    ) -> str:
         """The words of a segment still being spoken that are certain by now: those in `state`
-        (shown before) plus the new ones. Without a state, just this update's certain words."""
+        (shown before) plus the new ones. Without a state, just this update's certain words.
+        `context`: the text recognized just before, in `lang`, as in asr.Transcriber.transcribe_partial."""
         state = state if state is not None else StreamState()
         if state.lang != lang:
             state.lang, state.tokens, state.ends = lang, [], []
         tok = self.tokenizer(lang)
-        initial = fit_prompt(self.count_tokens, prompt) if prompt else ""
+        context = context.strip()
+        initial = fit_prompt(self.count_tokens, prompt, context) if prompt or context else ""
         feats, frames = self.encode(audio)
         new, where, stats = self.decode(feats, frames, lang, initial, state.tokens, is_last=False)
         new, where = self.drop_last_word(tok, new, where)

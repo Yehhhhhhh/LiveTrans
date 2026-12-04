@@ -1004,11 +1004,21 @@ class AudioSession:
         self.partial_frame = self.seg.frames_seen
         audio_end = round((self.bases.get(self.run, 0) + self.seg.frames_seen * FRAME) / 16000, 3)
         # The event loop only keeps weak references to tasks: hold one until it is done.
-        t = asyncio.create_task(self.run_partial(audio, self.seg.index, audio_end))
+        t = asyncio.create_task(self.run_partial(audio, self.seg.index, audio_end, self.partial_context()))
         self.partial_tasks.add(t)
         t.add_done_callback(self.partial_tasks.discard)
 
-    async def run_partial(self, audio, index: int, audio_end: float) -> None:
+    def partial_context(self) -> tuple[str, str]:
+        """(text, language) to give the segment in progress as context: what its final pass will
+        be given (transcribe_batch), so that the live words match the final text."""
+        if not (self.use_context and self.ctx_text and self.ctx_run == self.run):
+            return "", ""
+        start = (self.bases.get(self.run, 0) + self.seg.seg_start_frame * FRAME) / 16000
+        if 0 <= start - self.ctx_end <= CONTEXT_MAX_GAP_S:
+            return self.ctx_text, self.ctx_lang
+        return "", ""
+
+    async def run_partial(self, audio, index: int, audio_end: float, context: tuple[str, str] = ("", "")) -> None:
         # audio_end: the stream position (seconds) of the newest audio in `audio`; the page shows
         # how long after sending that audio its text came back.
         started_in = self.run  # 开始 pressed again meanwhile: the index means another segment now
@@ -1016,7 +1026,7 @@ class AudioSession:
             async with gpu_lock:
                 if index <= self.final_sent:
                     return
-                text = await to_thread_to_end(self.partial_job, audio, index, started_in)
+                text = await to_thread_to_end(self.partial_job, audio, index, started_in, context)
             if text and index > self.final_sent and index not in self.gone and self.run == started_in:
                 await self.ws.send_json({"type": "partial", "index": index, "text": text, "audio_end": audio_end})
         except Exception:  # noqa: BLE001 - a lost partial is harmless; the final pass follows
@@ -1024,8 +1034,9 @@ class AudioSession:
         finally:
             self.partial_busy = False
 
-    def partial_job(self, audio, index: int, started_in: int) -> str:
-        """Runs in a worker thread (see lang_lock)."""
+    def partial_job(self, audio, index: int, started_in: int, context: tuple[str, str] = ("", "")) -> str:
+        """Runs in a worker thread (see lang_lock). `context`: see partial_context; used only when
+        the segment is in its language, as the final pass does."""
         with self.lang_lock:
             gen, lang = self.mode_gen, self.language
             cached = self.detected_lang if self.detected_index == index else ""
@@ -1038,11 +1049,13 @@ class AudioSession:
                     with self.lang_lock:
                         if self.mode_gen == gen:
                             self.detected_index, self.detected_lang, self.detected_prob = index, lang, prob
+        # Passed only when there is one: older engines (and the tests' fakes) take no context.
+        kwargs = {"context": context[0]} if context[0] and context[1] == lang else {}
         if alignatt_on():
             state = self.shown.setdefault((started_in, index), alignatt.StreamState())
-            text = transcriber.transcribe_partial(audio, lang, self.prompt, state)
+            text = transcriber.transcribe_partial(audio, lang, self.prompt, state, **kwargs)
         else:
-            text = transcriber.transcribe_partial(audio, lang, self.prompt)
+            text = transcriber.transcribe_partial(audio, lang, self.prompt, **kwargs)
         with self.lang_lock:
             return text if self.mode_gen == gen else ""
 

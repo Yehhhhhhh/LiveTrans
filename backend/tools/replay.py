@@ -209,14 +209,21 @@ class Replay:
             return
         self.last_frame = seg.frames_seen
         t0 = self.timer()
-        text = self.partial_text(audio, seg.index)
+        text = self.partial_text(audio, seg.index, self.partial_context(seg.seg_start_frame * FRAME / SR))
         p = Partial(seg.index, self.now, self.now + self.timer() - t0, text)
         self.gpu_free = p.done
         self.partials.append(p)
         self.on_partial(p)
 
-    def partial_text(self, audio: np.ndarray, index: int) -> str:
-        """server's partial_job: the language detected once per segment, on enough audio."""
+    def partial_context(self, start: float) -> tuple[str, str]:
+        """server's partial_context: what the segment starting at `start` gets as context."""
+        if self.context and self.ctx["text"] and 0 <= start - self.ctx["end"] <= server.CONTEXT_MAX_GAP_S:
+            return self.ctx["text"], self.ctx["lang"]
+        return "", ""
+
+    def partial_text(self, audio: np.ndarray, index: int, context: tuple[str, str] = ("", "")) -> str:
+        """server's partial_job: the language detected once per segment, on enough audio, and the
+        context the segment's final pass will get."""
         lang = self.language
         if not is_fixed(lang):
             if self.lang_index == index:
@@ -225,10 +232,11 @@ class Replay:
                 lang, prob = self.tr.pick_language(audio, detect_among(lang))
                 if len(audio) >= server.PARTIAL_LANG_LOCK_S * SR:
                     self.lang_index, self.lang, self.lang_prob = index, lang, prob
+        kwargs = {"context": context[0]} if context[0] and context[1] == lang else {}
         if self.alignatt:
             state = self.states.setdefault(index, StreamState())
-            return self.tr.transcribe_partial(audio, lang, self.prompt, state)
-        return self.tr.transcribe_partial(audio, lang, self.prompt)
+            return self.tr.transcribe_partial(audio, lang, self.prompt, state, **kwargs)
+        return self.tr.transcribe_partial(audio, lang, self.prompt, **kwargs)
 
     def finish(self) -> None:
         """Mark the partials the page would have shown: those with text whose segment wasn't
