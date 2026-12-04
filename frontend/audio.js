@@ -218,6 +218,11 @@ async function describeShare(input) {
       // The app's own icon replaces the generic window emoji when the backend could read it.
       const icon = /^data:image\/png;base64,/.test(w.icon || '') ? w.icon : '';
       if (text) show(icon ? text : `🪟 ${text}`, `窗口：${text}${w.exe ? `（${w.exe}）` : ''}`, icon);
+      // New Teams plays meeting audio through its SlimCore media process, and Windows' per-process
+      // capture, which window audio relies on, only ever gets silence from it.
+      if (/^ms-teams\.exe$/i.test(w.exe || '') && state.audio?.inputs.sys === input) {
+        showMsg('Teams 桌面版的会议声音无法按窗口采集（只会得到静音）：请点「换窗口」改选「整个屏幕」，并勾选共享系统音频');
+      }
     } catch {
       /* keep the generic label */
     }
