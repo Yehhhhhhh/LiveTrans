@@ -2,6 +2,25 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { buildTranslationRequest, pickContext, postTranslate } from '../lib/translate.js';
 
+test('buildTranslationRequest sends each local CLI its own settings', () => {
+  const tr = {
+    useLocal: false,
+    claudeCli: { model: 'sonnet', effort: 'low' },
+    codexCli: { model: 'gpt-6-luna', effort: 'none' },
+    agyCli: { model: 'gemini-4-hydrogen-low' },
+    domain: '',
+  };
+  for (const [provider, config] of [
+    ['claude-cli', tr.claudeCli],
+    ['codex-cli', tr.codexCli],
+    ['agy-cli', tr.agyCli],
+  ]) {
+    const req = buildTranslationRequest({ ...tr, provider }, [], 'ciao', []);
+    assert.equal(req.provider, provider);
+    assert.equal(req.config, config);
+  }
+});
+
 test('pickContext selects the last eligible segments before the target', () => {
   const list = [
     { id: 1, text: 'done source', trStatus: 'done', translation: 'done target' },

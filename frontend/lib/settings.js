@@ -40,6 +40,11 @@ export const DEFAULTS = {
     contextSize: 3,
     openai: { baseUrl: 'https://api.openai.com/v1', apiKey: '', model: '' },
     claude: { apiKey: '', model: 'claude-opus-5-5', effort: 'low' },
+    // Local AI CLIs (provider 'claude-cli' / 'codex-cli' / 'agy-cli'); an empty model or effort
+    // leaves the CLI's own default.
+    claudeCli: { model: 'sonnet', effort: 'low' },
+    codexCli: { model: 'gpt-6-luna', effort: 'low' },
+    agyCli: { model: 'gemini-4-hydrogen-low' },
   },
   display: { origSize: 16, transSize: 22, showOrig: true, autoScroll: true },
   currentSessionId: '',

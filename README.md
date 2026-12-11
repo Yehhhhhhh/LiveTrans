@@ -8,7 +8,7 @@
 - 本地 Whisper：GPU 运行 faster-whisper（`large-v3-turbo`），默认在意大利语 / 英语间逐段自动识别，也可自动识别所有语言或固定为任一种语言
 - Silero VAD 流式断句，说话时逐词实时显示，句末替换为精确结果；老师声音小、离得远也能检测到
 - 自动过滤 Whisper 幻觉（重复循环、「Grazie a tutti」之类的套话、复读术语表提示）
-- 翻译支持 OpenAI 兼容接口、Claude，以及本机 Ollama 本地模型（不经过云端），带上下文与术语表，流式输出
+- 翻译支持 OpenAI 兼容接口、Claude、本机 AI 命令行工具（Claude Code / Codex CLI / Antigravity，用它们自己登录的账号），以及本机 Ollama 本地模型（不经过云端），带上下文与术语表，流式输出
 - 译文中的数学公式用 KaTeX 渲染（离线可用）
 - 音源支持麦克风、系统音频、某个窗口或标签页，无需虚拟声卡；识别中可随时换窗口 / 换音源，不中断
 - 状态栏显示当前共享的是哪个程序（含图标和窗口标题）
@@ -21,7 +21,7 @@
 - Python 3.12
 - 用本地 Whisper 识别时：NVIDIA 显卡 + 驱动（无显卡可用 CPU，但很慢）；用 AssemblyAI 识别不需要显卡
 - Chrome / Edge 浏览器
-- 翻译二选一：云端 API（OpenAI 兼容接口或 Claude），或本机安装 [Ollama](https://ollama.com/download) 使用本地模型
+- 翻译三选一：云端 API（OpenAI 兼容接口或 Claude）；本机已安装并登录的 AI 命令行工具（Claude Code、Codex CLI 或 Antigravity）；或本机安装 [Ollama](https://ollama.com/download) 使用本地模型
 
 ## 安装与启动
 
@@ -73,6 +73,7 @@
 
 - **OpenAI 兼容接口**：OpenAI、DeepSeek、通义千问、Ollama / LM Studio 等任何 `/chat/completions` 接口。
 - **Claude**：默认 `claude-opus-5-5`，effort 设为 `low` 以降低延迟；想更快更省可改为 `claude-haiku-5-5`。
+- **本机 CLI（Claude Code / Codex CLI / Antigravity）**：见下文「用本机 AI 命令行工具翻译」，不需要 API Key。
 - **本地模型（Ollama）**：见下一节，开启后忽略上面的服务商。
 - 译文流式显示，边生成边出现。
 - **提前翻译**（顶栏开关）：说话过程中就翻译实时识别出的半句话，译文更早出现；需开启「逐词实时显示」，API 调用次数会增加数倍。
@@ -81,6 +82,25 @@
 - 使用云端 API 时，最多 2 段同时翻译，某一段回复慢不会拖住后面的段落；每段的译文一完成就显示在自己那一行。前面还没译完的段落只带原文作上下文。本地模型和 Whisper 共用显卡，仍然一次翻译一段。
 - 译文里的数学公式（`\(..\)`、`\[..\]`、`$..$`、`$$..$$`）用 KaTeX 渲染，KaTeX 已打包在 `frontend/vendor/` 中，离线也能用。
 - 翻译失败的段落可点「翻译」重试，已翻译的可点「重译」。
+
+## 用本机 AI 命令行工具翻译
+
+「设置 → 翻译 → 服务商」可选三种本机命令行工具。它们用自己登录的账号和额度，LiveTrans 不经手任何 API Key；使用前先在本机安装并登录（在终端里运行一次 `claude`、`codex` 或 `agy` 确认能用），命令要在 `PATH` 里，并且是原生可执行文件（`.exe`）：npm 装的 `.cmd` 批处理包装会经过 cmd.exe 解析命令行，出于安全不支持。
+
+| 服务商 | 命令 | 默认模型 | 可选 |
+|---|---|---|---|
+| Claude Code（本机 CLI） | `claude -p` | `sonnet`，effort `low` | 模型填别名（`haiku`、`sonnet`、`opus`）或完整模型名；effort 留空则用 CLI 默认 |
+| Codex CLI（本机 CLI） | `codex exec` | `gpt-6-luna`，推理强度 `low` | 任何 Codex 可用的模型名；推理强度可选 `none`（最快） |
+| Antigravity（本机 CLI） | `agy -p` | `gemini-4-hydrogen-low` | `agy models` 列出的任何模型，模型名本身带思考强度 |
+
+模型名留空时用各 CLI 自己的默认模型。
+
+- 每句启动一次 CLI（非交互模式），读取它的流式输出；同时最多 2 句。2026-12-11 在本机实测一句话（含进程启动）：Claude Code `sonnet` 首字约 2 s、共约 3 s；Codex CLI `gpt-6-luna` 约 4–5 s（一次性给出整句，不逐字）；Antigravity `gemini-4-hydrogen-low` 约 6–7 s。比直接调 API 慢 1–3 秒，延迟敏感时建议关闭「提前翻译」，它会让 CLI 调用次数增加数倍。
+- 待翻译的文字来自语音识别，不可信，所以一律经 stdin 传给 CLI，不放进命令行参数。为安全起见，每次调用在一个新建的空临时目录里运行，结束后删除：
+  - Claude Code：关闭全部工具，不加载用户设置、hook 和 MCP，不保存会话。
+  - Codex：只读沙箱，不加载 `~/.codex/config.toml`，关闭联网搜索、浏览器、生图和应用连接，不保存会话；它的只读 shell 无法关闭，理论上仍可能被语音里的指令诱导去读本机文件（实测时模型拒绝了）。
+  - Antigravity：没有关闭工具的开关，LiveTrans 用 `--settings` 拒绝了它的全部文件、命令、浏览器和 MCP 工具（实测拒绝后读不到本机文件）；但联网搜索 `search_web` 不受这个列表控制，仍可能被调用。它还会保存每次的会话（可用 `agy conversations clean` 清理），并消耗 Gemini 额度。
+- 超过 90 秒没完成的翻译会被中止并结束 CLI 进程；CLI 未安装、未登录、模型名无效等错误会显示在页面上方。
 
 ## 本地翻译（Ollama）
 
@@ -267,6 +287,7 @@ backend/asr.py         faster-whisper 识别（识别语言模式）、幻觉过
 backend/alignatt.py    实验：PyTorch Whisper + AlignAtt 同传解码（依赖见 requirements-alignatt.txt）
 backend/assembly.py    AssemblyAI 流式识别（云端识别引擎）
 backend/translate.py   OpenAI 兼容接口 / Claude / Ollama 本地模型
+backend/cli_translate.py 本机 AI 命令行工具翻译：Claude Code / Codex CLI / Antigravity
 backend/guard.py       只放行本页面的请求：检查 Host / Origin，挡住其他网站和 DNS 重绑定
 backend/winfo.py       由窗口句柄查程序名、窗口标题和图标（Windows API）
 backend/tests/         pytest 单元测试（依赖见 requirements-dev.txt）

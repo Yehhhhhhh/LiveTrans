@@ -22,7 +22,14 @@ export function buildTranslationRequest(tr, glossary, text, context) {
   const p = tr.useLocal ? 'ollama' : tr.provider;
   return {
     provider: p,
-    config: { claude: tr.claude, openai: tr.openai, ollama: tr.local }[p],
+    config: {
+      claude: tr.claude,
+      openai: tr.openai,
+      ollama: tr.local,
+      'claude-cli': tr.claudeCli,
+      'codex-cli': tr.codexCli,
+      'agy-cli': tr.agyCli,
+    }[p],
     text,
     context,
     glossary: relevantGlossary(glossary, [text, ...context.map((c) => c.src)]),
