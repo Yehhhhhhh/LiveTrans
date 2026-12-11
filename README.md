@@ -99,8 +99,9 @@
 - **上下文过长时自动压缩**：常驻进程保留着对话，每句都会让它变长。自上次压缩以来收发的文字超过 30000 字时，LiveTrans 让它压缩（Claude Code 和 Antigravity 用 `/compact`，Codex 用 app-server 的 `thread/compact/start`），只保留课程主题、已确定的术语译法和说话人的用语习惯（压缩期间这个进程不接新句子，由别的进程接手）。每句仍自带上下文和术语表，译文不依赖压缩后留下什么。压缩失败的进程直接关掉，下一句启动新的。
 - **Codex 用的是实验性的 app-server**（`codex exec` 不能常驻）。它的接口以后可能变化；如果某个 Codex 版本改坏了，可以暂时换用别的服务商。app-server 没有 `--ignore-user-config`，会读取 `~/.codex/config.toml`，所以 LiveTrans 启动时：
   - 按名字逐个关掉配置里的 MCP 服务器（`-c mcp_servers.<名字>.enabled=false`），并关闭 shell、插件、hook、应用连接、浏览器、电脑操控、生图和联网搜索；会话不保存（`ephemeral`），只读沙箱，不允许审批。
-  - 万一仍有 MCP 服务器启动，立即结束这个进程并报错。
-  - 配置文件读不了，或 MCP 服务器的名字含空格、引号等无法这样关掉的字符时，退回每句启动一次 `codex exec --ignore-user-config`（每句约 4–5 s，不逐字输出）。
+  - **启动会话之前先核对**：用 app-server 的 `config/read` 读出 Codex 最终生效的配置（合并了用户配置、系统配置 `C:\ProgramData\OpenAI\Codex\config.toml`、profile 等所有来源），只有每个 MCP 服务器都已关闭、上述功能开关都已关闭、联网搜索关闭、只读沙箱、不允许审批、没有使用 profile 时才开始会话（MCP 服务器在会话开始时才启动）。有任何一项不满足，就退回每句启动一次 `codex exec --ignore-user-config`（每句约 4–5 s，不逐字输出），服务日志里会写明原因。
+  - 配置文件读不了，或 MCP 服务器的名字含空格、引号等无法这样关掉的字符时，同样退回 `codex exec`。
+  - 万一会话开始后仍有 MCP 服务器启动，立即结束这个进程并报错（这是事后补救，真正的防线是上面的核对）。
 - 2026-12-11 在本机实测一句话（首字 / 共计）：Claude Code `sonnet` 常驻后约 0.6–1 s / 1 s（第一句含启动约 1–2 s）；Antigravity `gemini-4-hydrogen-low` 常驻后约 2 s / 2 s（第一句约 4 s）；Codex `gpt-6-luna` 常驻后约 0.5–0.9 s / 0.8–1.1 s，并且逐字输出（第一句约 2.6 s）。压缩一次：Claude Code 约 8 s，Antigravity 约 4 s，Codex 约 2.5 s。
 - 待翻译的文字来自语音识别，不可信，所以一律经 stdin 传给 CLI，不放进命令行参数。为安全起见，每个进程在一个新建的空临时目录里运行，进程结束后删除：
   - Claude Code：关闭全部工具，不加载用户设置、hook 和 MCP，不保存会话。

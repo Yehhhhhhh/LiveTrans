@@ -209,6 +209,10 @@ def parse_agy(event: dict) -> str | None:
     return None
 
 
+class SessionUnsafe(TranslateError):
+    """The CLI can't be run as a session with the isolation it needs (use run_cli instead)."""
+
+
 class SessionProtocol:
     """How one running CLI takes messages on stdin and answers on stdout (see cli_session).
 
@@ -231,7 +235,9 @@ class SessionProtocol:
         """Lines to send once the CLI has started; ready() then tells when it has answered."""
         return []
 
-    def ready(self, event: dict) -> bool:
+    def ready(self, event: dict) -> bool | str:
+        """True once the CLI is ready for messages, False to keep waiting, or a line to send next.
+        Raises SessionUnsafe if the CLI must not be used as a session."""
         return True
 
     def message(self, user: str) -> str:
@@ -278,9 +284,12 @@ def agy_session(config: dict, system: str) -> tuple[list[str], SessionProtocol]:
 
 
 # Codex's app server (experimental): JSON-RPC over stdin/stdout, one thread per process.
-# Unlike `codex exec` it has no --ignore-user-config, so the user's ~/.codex/config.toml is loaded:
-# its MCP servers (mail, calendar...) are switched off one by one by name, the other tools by
-# feature flag. Should an MCP server start anyway, the session is stopped (CodexProtocol.check).
+# Unlike `codex exec` it has no --ignore-user-config, so the user's config is loaded: the MCP
+# servers in ~/.codex/config.toml (mail, calendar...) are switched off one by one by name, the
+# other tools by feature flag. Before the thread starts (and with it any MCP server), the config
+# Codex ended up with, from every source it reads, is checked (CodexProtocol.verify); if anything
+# is left on, Codex runs as `codex exec --ignore-user-config` instead. Should an MCP server start
+# anyway, the session is stopped (CodexProtocol.check).
 CODEX_FEATURES_OFF = (
     "apps", "browser_use", "browser_use_external", "computer_use", "image_generation", "hooks",
     "plugins", "remote_plugin", "shell_tool", "multi_agent", "in_app_browser", "goals", "memories",
@@ -309,8 +318,10 @@ class CodexProtocol(SessionProtocol):
         self.model, self.effort, self.system = model, effort, system
         self.key = (model, effort, system)
         self.thread_id = ""
+        self.cwd = ""
         self._next_id = 0
         self._waiting = 0  # id of the request whose error would end the turn
+        self._config_read = 0  # id of the config/read request
 
     def _request(self, method: str, params: dict) -> str:
         self._next_id += 1
@@ -318,8 +329,41 @@ class CodexProtocol(SessionProtocol):
         return json.dumps({"jsonrpc": "2.0", "id": self._next_id, "method": method, "params": params}, ensure_ascii=False) + "\n"
 
     def handshake(self, cwd: str) -> list[str]:
+        self.cwd = cwd
+        init = self._request("initialize", {"clientInfo": {"name": "livetrans", "version": "1"}})
+        initialized = json.dumps({"jsonrpc": "2.0", "method": "initialized"}) + "\n"
+        read = self._request("config/read", {"cwd": cwd})
+        self._config_read = self._next_id
+        return [init, initialized, read]
+
+    @staticmethod
+    def verify(config: object) -> str:
+        """Why the effective config is not safe to run translations with ("" if it is)."""
+        if not isinstance(config, dict):
+            return "无法读取配置"
+        if config.get("profile"):
+            return f"使用了 profile {config.get('profile')}"
+        servers = config.get("mcp_servers") or {}
+        if not isinstance(servers, dict):
+            return "无法读取 MCP 服务器配置"
+        on = [n for n, v in servers.items() if not (isinstance(v, dict) and v.get("enabled") is False)]
+        if on:
+            return "仍启用 MCP 服务器 " + "、".join(map(str, on))
+        features = config.get("features")
+        if not isinstance(features, dict):
+            return "无法读取功能开关"
+        on = [f for f in CODEX_FEATURES_OFF if features.get(f) is not False]
+        if on:
+            return "未能关闭 " + "、".join(on)
+        expected = {"web_search": "disabled", "sandbox_mode": "read-only", "approval_policy": "never"}
+        wrong = [k for k, v in expected.items() if config.get(k) != v]
+        if wrong:
+            return "设置未生效：" + "、".join(wrong)
+        return ""
+
+    def _thread_start(self) -> str:
         params = {
-            "cwd": cwd,
+            "cwd": self.cwd,
             "ephemeral": True,  # keep no session files
             "sandbox": "read-only",
             "approvalPolicy": "never",
@@ -327,18 +371,24 @@ class CodexProtocol(SessionProtocol):
         }
         if self.model:
             params["model"] = self.model
-        init = self._request("initialize", {"clientInfo": {"name": "livetrans", "version": "1"}})
-        initialized = json.dumps({"jsonrpc": "2.0", "method": "initialized"}) + "\n"
-        return [init, initialized, self._request("thread/start", params)]
+        return self._request("thread/start", params)
 
-    def ready(self, event: dict) -> bool:
+    def ready(self, event: dict) -> bool | str:
         self.parse(event)  # raises on an error
-        if event.get("id") == self._waiting and "method" not in event:
-            self.thread_id = ((event.get("result") or {}).get("thread") or {}).get("id") or ""
-            if not self.thread_id:
-                raise TranslateError("Codex：没有返回会话编号")
-            return True
-        return False
+        if event.get("id") != self._waiting or "method" in event:
+            return False
+        result = event.get("result")
+        if not isinstance(result, dict):
+            raise TranslateError("Codex：无法识别的回应")
+        if self._waiting == self._config_read:
+            if reason := self.verify(result.get("config")):
+                raise SessionUnsafe(f"Codex app-server 不够安全（{reason}）")
+            return self._thread_start()
+        thread = result.get("thread")
+        self.thread_id = thread.get("id") if isinstance(thread, dict) else ""
+        if not self.thread_id or not isinstance(self.thread_id, str):
+            raise TranslateError("Codex：没有返回会话编号")
+        return True
 
     def message(self, user: str) -> str:
         params = {"threadId": self.thread_id, "input": [{"type": "text", "text": user}]}
@@ -577,7 +627,7 @@ def _close(pipe) -> None:
         return
     try:
         pipe.close()
-    except (OSError, ValueError):
+    except (OSError, ValueError, RuntimeError):
         pass
 
 

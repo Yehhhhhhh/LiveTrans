@@ -389,7 +389,20 @@ def test_batch_wrapper_is_refused(monkeypatch):
 # ---------------------------------------------------------------- Codex app server (JSON-RPC)
 
 
-def codex_server(text="好", turn=None):
+def safe_codex_config(**changes):
+    config = {
+        "mcp_servers": {"server-a": {"enabled": False, "command": "x"}, "server_b": {"enabled": False}},
+        "features": {f: False for f in cli_translate.CODEX_FEATURES_OFF} | {"fast_mode": True},
+        "web_search": "disabled",
+        "sandbox_mode": "read-only",
+        "approval_policy": "never",
+        "profile": None,
+    }
+    config.update(changes)
+    return config
+
+
+def codex_server(text="好", turn=None, config=None):
     """reply() for a fake `codex app-server`: turn(msg, proc) may return the events of a turn."""
 
     def reply(msg, p):
@@ -398,6 +411,8 @@ def codex_server(text="好", turn=None):
             return [{"id": mid, "result": {"userAgent": "fake"}}]
         if method == "initialized":
             return []
+        if method == "config/read":
+            return [{"id": mid, "result": {"config": config or safe_codex_config()}}]
         if method == "thread/start":
             return [{"id": mid, "result": {"thread": {"id": "thread-1"}}}, {"method": "thread/started", "params": {}}]
         if method == "thread/compact/start":
@@ -447,13 +462,14 @@ def test_codex_app_server_session(cli, codex_home):
     assert 'web_search="disabled"' in argv
     assert not any("-x --y" in a for a in argv)
     msgs = procs[0].messages
-    assert [m.get("method") for m in msgs] == ["initialize", "initialized", "thread/start", "turn/start", "turn/start"]
-    start = msgs[2]["params"]
+    assert [m.get("method") for m in msgs] == ["initialize", "initialized", "config/read", "thread/start", "turn/start", "turn/start"]
+    assert msgs[2]["params"]["cwd"] == state["cwds"][0]
+    start = msgs[3]["params"]
     assert start["ephemeral"] is True and start["sandbox"] == "read-only" and start["approvalPolicy"] == "never"
     assert start["model"] == "gpt-6-luna"
     assert "同声传译员" in start["baseInstructions"]
     assert start["cwd"] == state["cwds"][0]
-    turn = msgs[3]["params"]
+    turn = msgs[4]["params"]
     assert turn["threadId"] == "thread-1" and turn["effort"] == "low"
     assert turn["input"][0]["text"].endswith("-x --y") and "原文：prima" in turn["input"][0]["text"]
 
@@ -536,13 +552,13 @@ def test_codex_compaction(cli, codex_home, monkeypatch):
 
     async def go(t):
         await tr(t, "codex-cli")
-        while len(procs[0].messages) < 5:
+        while len(procs[0].messages) < 6:
             await asyncio.sleep(0.01)
         await asyncio.sleep(0.05)
         return await tr(t, "codex-cli")
 
     assert run(go) == "好"
-    assert [m.get("method") for m in procs[0].messages][3:] == ["turn/start", "thread/compact/start", "turn/start"]
+    assert [m.get("method") for m in procs[0].messages][4:] == ["turn/start", "thread/compact/start", "turn/start"]
 
 
 @pytest.mark.parametrize("config", ['[mcp_servers."my server"]\ncommand = "x"\n', "not = [toml"])
@@ -567,3 +583,78 @@ def test_codex_without_config_file(cli, tmp_path, monkeypatch):
     state["reply"] = codex_server()
     assert run(lambda t: tr(t, "codex-cli")) == "好"
     assert argvs[0][1] == "app-server" and not any("mcp_servers" in a for a in argvs[0])
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        safe_codex_config(mcp_servers={"server-a": {"enabled": False}, "from-profile": {"command": "x"}}),
+        safe_codex_config(mcp_servers={"server-a": {"enabled": True}}),
+        safe_codex_config(profile="work"),
+        safe_codex_config(features={f: False for f in cli_translate.CODEX_FEATURES_OFF if f != "shell_tool"}),
+        safe_codex_config(web_search="live"),
+        safe_codex_config(sandbox_mode="workspace-write"),
+        safe_codex_config(approval_policy="on-request"),
+        "not a config",
+    ],
+)
+def test_codex_unsafe_effective_config_falls_back_before_the_thread_starts(cli, codex_home, monkeypatch, config):
+    procs, _, state = cli
+    state["reply"] = codex_server(config=config)
+    seen = []
+
+    async def run_cli(provider_id, config, system, user):
+        seen.append(provider_id)
+        yield "好"
+
+    monkeypatch.setattr(cli_translate, "run_cli", run_cli)
+
+    async def go(t):
+        return [await tr(t, "codex-cli"), await tr(t, "codex-cli")]
+
+    assert run(go) == ["好", "好"]
+    assert seen == ["codex-cli", "codex-cli"]
+    assert len(procs) == 1 and procs[0].killed  # checked once, then remembered
+    assert "thread/start" not in [m.get("method") for m in procs[0].messages]
+
+
+def test_a_cli_that_stops_reading_stdin_times_out(cli, monkeypatch):
+    procs, _, state = cli
+    monkeypatch.setattr(cli_translate, "CLI_TIMEOUT", 0.3)
+    release = threading.Event()
+
+    def reply(msg, p):
+        release.wait(5)  # the write blocks, as with a full pipe
+        return []
+
+    state["reply"] = reply
+    try:
+        with pytest.raises(TranslateError, match="超过 0 秒"):
+            run(tr)
+        assert procs[0].killed
+    finally:
+        release.set()
+
+
+def test_cancelled_while_reading_stderr_still_frees_the_session(cli, monkeypatch):
+    procs, _, state = cli
+    state["reply"] = lambda msg, p: None  # exits mid-turn
+
+    async def slow_tail(self):
+        await asyncio.sleep(10)
+        return ""
+
+    monkeypatch.setattr(cli_session._Session, "stderr_tail", slow_tail)
+
+    async def go(t):
+        task = asyncio.ensure_future(tr(t))
+        while not procs or procs[0].code is None:
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.05)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        return t._cli_pool._sessions
+
+    assert run(go) == []
+    assert procs[0].killed
