@@ -1,0 +1,322 @@
+"""Translation through a locally installed AI CLI: Claude Code, Codex CLI or Antigravity (agy).
+
+Each translation starts the CLI once in non-interactive mode and reads its streamed JSON output.
+The CLI signs in with its own account (no API key passes through LiveTrans), runs in an empty
+scratch folder with as few tools as it allows, and keeps no session where it can.
+
+Measured on Windows 11 (2026-12-11), one short sentence, process start included: Claude Code
+(sonnet) about 2-3 s, Codex CLI (gpt-6-luna, effort low) about 4-5 s, Antigravity
+(gemini-4-hydrogen-low) about 5 s. A long-running process per CLI would save the start-up time,
+but each one keeps a conversation that grows with every sentence, so every call starts afresh.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+from collections.abc import AsyncIterator, Callable
+from dataclasses import dataclass
+
+from translate import TranslateError
+
+# Seconds a translation may take, process start included, before the CLI is stopped.
+CLI_TIMEOUT = 90.0
+# A Windows command line holds at most 32767 characters; agy takes its prompt only as an argument.
+MAX_ARG_PROMPT = 30000
+# How much of the CLI's stderr an error message quotes.
+STDERR_TAIL = 400
+
+EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+
+
+@dataclass(frozen=True)
+class CliProvider:
+    name: str  # shown in error messages
+    exe: str  # command looked up on PATH
+    build: Callable[[dict, str, str], tuple[list[str], str | None]]  # -> (args, stdin text)
+    parse: Callable[[dict], str | None]  # one JSON line -> text delta (None: nothing to show)
+    install_hint: str
+
+
+def _effort(config: dict) -> str:
+    effort = (config.get("effort") or "").strip()
+    return effort if effort in EFFORTS else ""
+
+
+# Model names and aliases: "sonnet", "claude-sonnet-5-5[1m]", "gpt-6-luna", "gemini-4-neon-low"...
+# Passed as one argument (no shell); a leading "-" would be read as an option.
+MODEL_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@\[\]-]*$")
+
+
+def _model(config: dict) -> str:
+    model = (config.get("model") or "").strip()
+    if model and not MODEL_NAME.match(model):
+        raise TranslateError(f"模型名无效：{model}")
+    return model
+
+
+def build_claude(config: dict, system: str, user: str) -> tuple[list[str], str | None]:
+    args = [
+        "-p",
+        "--output-format", "stream-json",
+        "--verbose",  # required by stream-json in print mode
+        "--include-partial-messages",
+        "--system-prompt", system,
+        "--tools", "",  # no tools: the text to translate comes from speech and is not trusted
+        "--strict-mcp-config",  # no MCP servers
+        "--setting-sources", "",  # no user/project settings, hooks or CLAUDE.md
+        "--no-session-persistence",
+    ]
+    if model := _model(config):
+        args += ["--model", model]
+    if effort := _effort(config):
+        args += ["--effort", effort]
+    return args, user
+
+
+def parse_claude(event: dict) -> str | None:
+    kind = event.get("type")
+    if kind == "stream_event":
+        ev = event.get("event") or {}
+        delta = ev.get("delta") or {}
+        if ev.get("type") == "content_block_delta" and delta.get("type") == "text_delta":
+            return delta.get("text") or None
+    elif kind == "result" and event.get("is_error"):
+        raise TranslateError(f"Claude Code：{str(event.get('result') or event.get('subtype') or '出错')[:300]}")
+    return None
+
+
+def build_codex(config: dict, system: str, user: str) -> tuple[list[str], str | None]:
+    args = [
+        "exec",
+        "--json",
+        "--ephemeral",  # keep no session files
+        "--ignore-user-config",  # no MCP servers, plugins or connectors from ~/.codex/config.toml
+        "--ignore-rules",
+        "--skip-git-repo-check",
+        "-s", "read-only",
+        "-c", 'approval_policy="never"',
+        "--color", "never",
+    ]
+    if model := _model(config):
+        args += ["-m", model]
+    if effort := _effort(config):
+        args += ["-c", f'model_reasoning_effort="{effort}"']
+    # Codex has no system prompt option: the instructions go first in the one prompt.
+    return args + ["-"], f"{system}\n\n{user}"
+
+
+def parse_codex(event: dict) -> str | None:
+    kind = event.get("type")
+    if kind == "item.completed":
+        item = event.get("item") or {}
+        if item.get("type") == "agent_message":
+            return item.get("text") or None
+        if item.get("type") == "error":
+            raise TranslateError(f"Codex：{str(item.get('message') or '出错')[:300]}")
+    elif kind in ("turn.failed", "error"):
+        err = event.get("error") or {}
+        msg = err.get("message") if isinstance(err, dict) else err
+        raise TranslateError(f"Codex：{str(msg or event.get('message') or '出错')[:300]}")
+    return None
+
+
+def build_agy(config: dict, system: str, user: str) -> tuple[list[str], str | None]:
+    prompt = f"{system}\n\n{user}"
+    if len(prompt) > MAX_ARG_PROMPT:
+        raise TranslateError("内容过长，Antigravity 无法接收（请减少术语表或上下文句数）")
+    # agy reads no prompt from stdin; "-p=<prompt>" keeps a prompt starting with "-" from
+    # being read as an option.
+    args = [f"-p={prompt}", "--output-format", "stream-json", "--print-timeout", f"{int(CLI_TIMEOUT)}s"]
+    if model := _model(config):
+        args += ["--model", model]
+    if effort := _effort(config):
+        args += ["--effort", effort]
+    return args, None
+
+
+def parse_agy(event: dict) -> str | None:
+    kind = event.get("event")
+    if kind == "step_update":
+        step = event.get("step_update") or {}
+        if step.get("step_type") == "agent_response":
+            return step.get("text_delta") or None
+    elif kind == "result":
+        result = event.get("result") or {}
+        if result.get("status") not in (None, "SUCCESS"):
+            detail = result.get("error") or result.get("response") or result.get("status")
+            raise TranslateError(f"Antigravity：{str(detail)[:300]}")
+    elif kind == "error":
+        err = event.get("error")
+        msg = err.get("message") if isinstance(err, dict) else err
+        raise TranslateError(f"Antigravity：{str(msg or '出错')[:300]}")
+    return None
+
+
+PROVIDERS: dict[str, CliProvider] = {
+    "claude-cli": CliProvider(
+        "Claude Code", "claude", build_claude, parse_claude,
+        "未找到 claude 命令，请先安装 Claude Code 并登录",
+    ),
+    "codex-cli": CliProvider(
+        "Codex CLI", "codex", build_codex, parse_codex,
+        "未找到 codex 命令，请先安装 Codex CLI 并登录",
+    ),
+    "agy-cli": CliProvider(
+        "Antigravity", "agy", build_agy, parse_agy,
+        "未找到 agy 命令，请先安装 Antigravity CLI 并登录",
+    ),
+}
+
+
+def _workdir() -> str:
+    """An empty folder for the CLIs to run in, so they see no project files."""
+    path = os.path.join(tempfile.gettempdir(), "livetrans-cli")
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def _kill_tree(proc: subprocess.Popen) -> None:
+    if proc.poll() is not None:
+        return
+    if sys.platform == "win32":
+        # The CLIs may start helper processes; /T stops those too.
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+            check=False,
+        )
+    try:
+        proc.kill()
+    except OSError:
+        pass
+
+
+def _spawn(argv: list[str], stdin_text: str | None) -> subprocess.Popen:
+    """Start the CLI (a seam for tests)."""
+    kwargs = {}
+    if sys.platform == "win32":
+        kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+    return subprocess.Popen(
+        argv,
+        stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        cwd=_workdir(),
+        **kwargs,
+    )
+
+
+async def run_cli(provider_id: str, config: dict, system: str, user: str) -> AsyncIterator[str]:
+    """Yield the translation's text deltas as the CLI streams them."""
+    provider = PROVIDERS[provider_id]
+    exe = shutil.which(provider.exe)
+    if exe is None:
+        raise TranslateError(provider.install_hint)
+    if exe.lower().endswith((".cmd", ".bat")):
+        # A batch wrapper (e.g. from npm) runs through cmd.exe, which would interpret characters
+        # of the prompt on the command line: only start real executables.
+        raise TranslateError(f"{provider.name} 是批处理脚本（{os.path.basename(exe)}），不支持；请安装原生版本（.exe）")
+    args, stdin_text = provider.build(config, system, user)
+
+    loop = asyncio.get_running_loop()
+    queue: asyncio.Queue = asyncio.Queue()
+    stderr_buf = bytearray()
+    try:
+        proc = _spawn([exe, *args], stdin_text)
+    except OSError as e:
+        raise TranslateError(f"无法启动 {provider.name}：{e}") from e
+
+    # Pipes are read in threads: this works on any event loop, and stderr can't fill up and
+    # block the CLI while stdout is being read.
+    def put(item: bytes | None) -> None:
+        try:
+            loop.call_soon_threadsafe(queue.put_nowait, item)
+        except RuntimeError:
+            pass  # the event loop has closed: nobody is reading any more
+
+    def read_stdout() -> None:
+        try:
+            for line in proc.stdout:
+                put(line)
+        except (OSError, ValueError):
+            pass  # the pipe was closed under us (the CLI was stopped)
+        finally:
+            put(None)
+
+    def read_stderr() -> None:
+        try:
+            for chunk in iter(lambda: proc.stderr.read(4096), b""):
+                stderr_buf.extend(chunk)
+                del stderr_buf[: max(0, len(stderr_buf) - 4 * STDERR_TAIL)]
+        except (OSError, ValueError):
+            pass
+
+    def write_stdin() -> None:
+        try:
+            proc.stdin.write(stdin_text.encode("utf-8"))
+            proc.stdin.close()
+        except OSError:
+            pass  # the CLI exited early; its exit code and stderr tell why
+
+    threads = [threading.Thread(target=read_stdout, daemon=True), threading.Thread(target=read_stderr, daemon=True)]
+    if stdin_text is not None:
+        threads.append(threading.Thread(target=write_stdin, daemon=True))
+    for t in threads:
+        t.start()
+
+    deadline = loop.time() + CLI_TIMEOUT
+    got_text = False
+    finished = False
+    try:
+        while True:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                raise TranslateError(f"{provider.name} 超过 {int(CLI_TIMEOUT)} 秒没有完成翻译")
+            try:
+                line = await asyncio.wait_for(queue.get(), remaining)
+            except TimeoutError:
+                continue  # reported at the top of the loop
+            if line is None:
+                break
+            line = line.decode("utf-8", "replace").strip()
+            if not line.startswith("{"):
+                continue  # not an event (e.g. a warning printed to stdout)
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            delta = provider.parse(event)
+            if delta:
+                got_text = True
+                yield delta
+        try:
+            code = await asyncio.to_thread(proc.wait, max(0.0, deadline - loop.time()))
+        except subprocess.TimeoutExpired as e:
+            raise TranslateError(f"{provider.name} 超过 {int(CLI_TIMEOUT)} 秒没有退出") from e
+        finished = True
+        if code != 0:
+            err = _stderr_tail(stderr_buf)
+            raise TranslateError(f"{provider.name} 退出码 {code}" + (f"：{err}" if err else ""))
+        if not got_text:
+            err = _stderr_tail(stderr_buf)
+            raise TranslateError(f"{provider.name} 没有返回译文" + (f"：{err}" if err else ""))
+    finally:
+        # Timed out, failed, or the client went away (the generator is closed): stop the CLI.
+        if not finished:
+            await asyncio.to_thread(_kill_tree, proc)
+
+
+def _stderr_tail(buf: bytearray) -> str:
+    text = bytes(buf).decode("utf-8", "replace").strip()
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    return " / ".join(lines)[-STDERR_TAIL:]

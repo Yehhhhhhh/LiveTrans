@@ -28,10 +28,20 @@ function bind(id, path, onChange) {
   });
 }
 
+const PROVIDER_FIELDS = {
+  openai: 'openaiFields',
+  claude: 'claudeFields',
+  'claude-cli': 'claudeCliFields',
+  'codex-cli': 'codexCliFields',
+  'agy-cli': 'agyCliFields',
+};
+
 function updateProviderFields() {
-  const claude = settings.tr.provider === 'claude';
-  $('openaiFields').classList.toggle('hidden', claude);
-  $('claudeFields').classList.toggle('hidden', !claude);
+  const p = settings.tr.provider in PROVIDER_FIELDS ? settings.tr.provider : 'openai';
+  for (const [k, id] of Object.entries(PROVIDER_FIELDS)) $(id).classList.toggle('hidden', k !== p);
+  const cli = p.endsWith('-cli');
+  $('apiHint').classList.toggle('hidden', cli);
+  $('cliHint').classList.toggle('hidden', !cli);
 }
 
 // Toggles shown both in the top bar and in settings.
@@ -147,6 +157,11 @@ export function setupSettings() {
   bind('clKey', 'tr.claude.apiKey');
   bind('clModel', 'tr.claude.model');
   bind('clEffort', 'tr.claude.effort');
+  bind('ccModel', 'tr.claudeCli.model');
+  bind('ccEffort', 'tr.claudeCli.effort');
+  bind('cxModel', 'tr.codexCli.model');
+  bind('cxEffort', 'tr.codexCli.effort');
+  bind('agModel', 'tr.agyCli.model');
   bind('trContext', 'tr.contextSize');
   bind('trDomain', 'tr.domain');
   bind('locBase', 'tr.local.baseUrl');

@@ -1,4 +1,5 @@
-"""Translation providers: any OpenAI-compatible endpoint, or Claude via the Anthropic SDK."""
+"""Translation providers: any OpenAI-compatible endpoint, Claude via the Anthropic SDK, a local
+Ollama model, or a locally installed AI CLI (see cli_translate.py)."""
 
 from __future__ import annotations
 
@@ -153,6 +154,11 @@ class Translator:
             return self._openai(config, system, user)
         if provider == "ollama":
             return self._ollama(config, system, user)
+        # Imported here: cli_translate imports TranslateError from this module.
+        from cli_translate import PROVIDERS, run_cli
+
+        if provider in PROVIDERS:
+            return run_cli(provider, config, system, user)
         raise TranslateError(f"未知服务商：{provider}")
 
     @staticmethod
