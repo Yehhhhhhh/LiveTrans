@@ -47,6 +47,15 @@ class _Exited(Exception):
     """The CLI exited (its stdout closed)."""
 
 
+# What reading an event of an unexpected shape raises (a field of another type, say: the CLI's
+# output format changed). Turned into a TranslateError; the session is stopped.
+_MALFORMED = (AttributeError, TypeError, KeyError, IndexError, ValueError)
+
+
+def _malformed(name: str) -> TranslateError:
+    return TranslateError(f"{name} 返回了无法识别的数据（版本更新后格式可能变了）")
+
+
 class _Session:
     def __init__(self, provider_id: str, key: tuple, proto: ct.SessionProtocol) -> None:
         self.provider = ct.PROVIDERS[provider_id]
@@ -206,6 +215,7 @@ class CliPool:
         self._tasks: set[asyncio.Task] = set()  # drains and compactions
         self._stopping: set[asyncio.Future] = set()  # sessions being stopped
         self._unsafe: set[tuple] = set()  # keys found unsafe to run as a session (see SessionUnsafe)
+        self._closed = False
 
     async def run(self, provider_id: str, config: dict, system: str, user: str) -> AsyncIterator[str]:
         """Yield the translation's text deltas, as cli_translate.run_cli does."""
@@ -271,6 +281,9 @@ class CliPool:
                 else:
                     self._discard(session)
                 raise
+            except _MALFORMED:
+                self._discard(session)
+                raise _malformed(provider.name) from None
             except BaseException:
                 # The client went away (the generator was closed or cancelled) mid-turn.
                 if sent and session.alive:
@@ -293,11 +306,14 @@ class CliPool:
             return
 
     async def close(self) -> None:
+        self._closed = True  # no session starts after this (see _acquire, _new_session)
         sessions, self._sessions = self._sessions, []
         for s in sessions:
             s.closed = True
-        for task in list(self._tasks):
+        tasks = list(self._tasks)
+        for task in tasks:
             task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
         await asyncio.gather(*(asyncio.to_thread(s.stop) for s in sessions), *self._stopping)
 
     # ------------------------------------------------------------------ sessions
@@ -313,6 +329,8 @@ class CliPool:
     ) -> _Session:
         loop = asyncio.get_running_loop()
         while True:
+            if self._closed:
+                raise TranslateError("翻译服务正在关闭")
             changed = self._changed
             # Sessions of other settings (another model, say) that are idle are no longer needed.
             for s in list(self._sessions):
@@ -344,6 +362,8 @@ class CliPool:
         name = s.provider.name
         try:
             await s.open(deadline)
+            if self._closed:  # closed while it was starting: close() didn't see it
+                raise TranslateError("翻译服务正在关闭")
         except TimeoutError:
             self._discard(s)
             raise TranslateError(f"{name} 超过 {int(ct.CLI_TIMEOUT)} 秒没有启动完成") from None
@@ -353,6 +373,9 @@ class CliPool:
             finally:
                 self._discard(s)
             raise TranslateError(f"{name} 启动后退出" + (f"：{err}" if err else "")) from None
+        except _MALFORMED:
+            self._discard(s)
+            raise _malformed(name) from None
         except BaseException:
             self._discard(s)
             raise
@@ -399,9 +422,17 @@ class CliPool:
     async def _drain(self, session: _Session, deadline: float) -> None:
         """Read the rest of a turn nobody waits for any more, then free the session."""
         try:
-            while not session.proto.turn_end(await session.event(deadline)):
-                pass
-        except (TimeoutError, _Exited, TranslateError):
+            while True:
+                event = await session.event(deadline)
+                ended = session.proto.turn_end(event)
+                try:
+                    session.proto.parse(event)
+                except TranslateError:
+                    if not ended:
+                        raise  # an error that doesn't end the turn: don't wait out the deadline
+                if ended:
+                    break
+        except (TimeoutError, _Exited, TranslateError, *_MALFORMED):
             self._discard(session)
             return
         except asyncio.CancelledError:
@@ -422,7 +453,7 @@ class CliPool:
                 proto.parse(event)  # raises if the compaction failed
                 if ended:
                     break
-        except (TimeoutError, _Exited, TranslateError):
+        except (TimeoutError, _Exited, TranslateError, *_MALFORMED):
             self._discard(session)  # the next translation starts a new one
             return
         except asyncio.CancelledError:

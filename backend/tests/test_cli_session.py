@@ -658,3 +658,95 @@ def test_cancelled_while_reading_stderr_still_frees_the_session(cli, monkeypatch
 
     assert run(go) == []
     assert procs[0].killed
+
+
+def test_closing_the_pool_mid_translation_starts_no_new_session(cli):
+    procs, _, state = cli
+
+    async def go(t):
+        await tr(t)  # the session is now a reused one, which would be retried on exit
+        state["reply"] = lambda msg, p: []  # the next turn never answers
+        task = asyncio.ensure_future(tr(t))
+        while len(procs[0].messages) < 2:
+            await asyncio.sleep(0.01)
+        await t._cli_pool.close()  # stops the CLI under the translation
+        with pytest.raises(TranslateError, match="正在关闭"):
+            await task
+
+    run(go)
+    assert len(procs) == 1 and procs[0].killed
+
+
+def test_a_closed_pool_starts_nothing(cli):
+    procs, _, _ = cli
+
+    async def go(t):
+        await tr(t)
+        await t._cli_pool.close()
+        with pytest.raises(TranslateError, match="正在关闭"):
+            await tr(t)
+
+    run(go)
+    assert len(procs) == 1
+
+
+def test_an_error_after_the_client_gave_up_frees_the_session_at_once(cli):
+    procs, _, state = cli
+    # agy: some text, then an error event and no result.
+    state["reply"] = lambda msg, p: [
+        {"event": "step_update", "step_update": {"step_type": "agent_response", "text_delta": "你"}},
+        {"event": "error", "error": {"message": "backend crashed"}},
+    ]
+
+    async def go(t):
+        gen = t.translate_stream("agy-cli", {}, "uno", [], [])
+        await gen.__anext__()
+        await gen.aclose()  # the client went away
+        for _ in range(100):  # well before the 90 s deadline
+            if procs[0].killed:
+                return True
+            await asyncio.sleep(0.01)
+        return False
+
+    assert run(go)
+    assert len(procs) == 1
+
+
+@pytest.mark.parametrize(
+    "events",
+    [
+        [{"method": "item/agentMessage/delta", "params": ["not", "a", "dict"]}],
+        [{"method": "turn/completed", "params": {"turn": ["completed"]}}],
+    ],
+)
+def test_codex_event_of_unexpected_shape_is_a_translate_error(cli, codex_home, events):
+    procs, _, state = cli
+    state["reply"] = codex_server(turn=lambda msg, p: [{"id": msg["id"], "result": {}}, *events])
+    with pytest.raises(TranslateError, match="无法识别的数据"):
+        run(lambda t: tr(t, "codex-cli"))
+    assert procs[0].killed
+
+
+def test_codex_unexpected_shape_during_start_is_a_translate_error(cli, codex_home):
+    procs, _, state = cli
+    base = codex_server()
+
+    def reply(msg, p):
+        events = base(msg, p)
+        if msg.get("method") == "config/read":  # a notification of an unexpected shape first
+            events = [{"method": "mcpServer/startupStatus/updated", "params": ["server-a"]}, *events]
+        return events
+
+    state["reply"] = reply
+    with pytest.raises(TranslateError, match="无法识别的数据"):
+        run(lambda t: tr(t, "codex-cli"))
+    assert procs[0].killed
+
+
+def test_codex_failed_turn_with_a_plain_string_error(cli, codex_home):
+    _, _, state = cli
+    state["reply"] = codex_server(
+        turn=lambda msg, p: [{"id": msg["id"], "result": {}}, {"method": "turn/completed", "params": {"turn": {"status": "failed", "error": "quota exhausted"}}}]
+    )
+    with pytest.raises(TranslateError, match="Codex：quota exhausted"):
+        run(lambda t: tr(t, "codex-cli"))

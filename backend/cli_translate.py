@@ -411,8 +411,10 @@ class CodexProtocol(SessionProtocol):
         if method == "turn/completed":
             turn = (event.get("params") or {}).get("turn") or {}
             if turn.get("status") not in ("completed", None):
-                err = (turn.get("error") or {}).get("message") or turn.get("status")
-                raise TranslateError(f"Codex：{str(err)[:300]}")
+                err = turn.get("error")
+                if isinstance(err, dict):
+                    err = err.get("message")
+                raise TranslateError(f"Codex：{str(err or turn.get('status'))[:300]}")
         elif method is None and "error" in event:
             err = event.get("error") or {}
             raise TranslateError(f"Codex：{str(err.get('message') if isinstance(err, dict) else err)[:300]}")
