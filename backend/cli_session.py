@@ -78,7 +78,7 @@ class _Session:
         self.workdir = tempfile.TemporaryDirectory(prefix="livetrans-cli-", ignore_cleanup_errors=True)
         try:
             self.proc = ct._spawn([exe, *args], "", self.workdir.name)
-        except OSError as e:
+        except (OSError, ValueError) as e:  # ValueError: a NUL in an argument
             self.workdir.cleanup()
             raise TranslateError(f"无法启动 {self.provider.name}：{e}") from e
         proc, loop, queue = self.proc, self.loop, self.queue
@@ -116,7 +116,7 @@ class _Session:
     async def open(self, deadline: float) -> None:
         """Send the protocol's opening lines and wait until the CLI is ready for messages."""
         lines = self.proto.handshake(self.workdir.name)
-        if not lines:
+        if not lines and not self.proto.waits:
             return
         for line in lines:
             await self.send(line, deadline)

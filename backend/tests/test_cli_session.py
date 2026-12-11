@@ -21,6 +21,11 @@ def claude_reply(*parts):
     return [{"type": "system", "subtype": "init"}, *map(claude_delta, parts), {"type": "result", "is_error": False}]
 
 
+def agy_init(tools=None):
+    tools = sorted(cli_translate.AGY_TOOLS) + sorted(cli_translate.AGY_HARMLESS) if tools is None else tools
+    return {"event": "init", "conversation_id": "c1", "init": {"model": "m", "tools": tools}}
+
+
 def agy_reply(*parts):
     steps = [{"event": "step_update", "step_update": {"step_type": "agent_response", "text_delta": p}} for p in parts]
     return [*steps, {"event": "result", "result": {"status": "SUCCESS"}}]
@@ -99,6 +104,8 @@ def cli(monkeypatch):
         argvs.append(argv)
         proc = FakeCli(lambda msg, p: state["reply"](msg, p), state.get("stderr", b""))
         procs.append(proc)
+        if argv[0].endswith("agy.exe"):  # agy reports its tools as soon as it starts
+            proc.emit([state.get("agy_init", agy_init())])
         return proc
 
     def kill(proc):
@@ -382,7 +389,7 @@ def test_model_that_looks_like_an_option_is_refused(cli):
 
 def test_batch_wrapper_is_refused(monkeypatch):
     monkeypatch.setattr(cli_translate.shutil, "which", lambda exe: f"C:/npm/{exe}.CMD")
-    with pytest.raises(TranslateError, match="批处理脚本"):
+    with pytest.raises(TranslateError, match="不是原生可执行文件"):
         run(lambda t: tr(t, "agy-cli"))
 
 
@@ -750,3 +757,94 @@ def test_codex_failed_turn_with_a_plain_string_error(cli, codex_home):
     )
     with pytest.raises(TranslateError, match="Codex：quota exhausted"):
         run(lambda t: tr(t, "codex-cli"))
+
+
+# ---------------------------------------------------------------- left over from PR #41
+
+
+@pytest.mark.parametrize("name", ["claude.cmd", "claude.bat", "claude.vbs", "claude.js", "claude.com", "claude"])
+def test_only_exe_files_are_started(monkeypatch, name):
+    monkeypatch.setattr(cli_translate.shutil, "which", lambda exe: f"C:/bin/{name}")
+    with pytest.raises(TranslateError, match="不是原生可执行文件"):
+        run(tr)
+
+
+@pytest.mark.parametrize("model", ["son\x00net", "son\x01net", "sonnet\x7f", "a\u2028b"])
+def test_model_with_control_characters_is_refused(cli, model):
+    procs, _, _ = cli
+    with pytest.raises(TranslateError, match="模型名无效"):
+        run(lambda t: tr(t, config={"model": model}))
+    assert not procs
+
+
+def test_nul_in_an_argument_is_a_translate_error(cli, monkeypatch):
+    # The course domain goes into Claude Code's --system-prompt; Popen refuses a NUL in it.
+    def spawn(argv, stdin_text, cwd):
+        if any("\x00" in a for a in argv):
+            raise ValueError("embedded null character")
+        raise AssertionError("expected a NUL")
+
+    monkeypatch.setattr(cli_translate, "_spawn", spawn)
+
+    async def go(t):
+        return await t.translate("claude-cli", {}, "ciao", [], [], "物理\x00学")
+
+    with pytest.raises(TranslateError, match="无法启动 Claude Code"):
+        run(go)
+
+
+def test_agy_tools_are_checked_before_any_text_is_sent(cli):
+    procs, _, state = cli
+    state["reply"] = lambda msg, p: agy_reply("好")
+    assert run(lambda t: tr(t, "agy-cli")) == "好"
+    assert len(procs[0].messages) == 1
+
+
+def test_agy_with_a_tool_livetrans_does_not_know_is_not_used(cli):
+    procs, _, state = cli
+    state["agy_init"] = agy_init(sorted(cli_translate.AGY_TOOLS) + ["finish", "send_email"])
+    state["reply"] = lambda msg, p: agy_reply("好")
+    with pytest.raises(TranslateError, match="不认识的工具（send_email）"):
+        run(lambda t: tr(t, "agy-cli"))
+    assert procs[0].killed and procs[0].messages == []  # the text never reached it
+
+
+@pytest.mark.parametrize("tools", [None, "read_file", [1, 2]])
+def test_agy_tool_list_of_unexpected_shape_is_refused(cli, tools):
+    procs, _, state = cli
+    state["agy_init"] = {"event": "init", "init": {"tools": tools}}
+    with pytest.raises(TranslateError, match="无法读取它的工具清单"):
+        run(lambda t: tr(t, "agy-cli"))
+    assert procs[0].messages == []
+
+
+def test_reading_stderr_does_not_block_the_event_loop(cli, monkeypatch):
+    # Codex once per translation (run_cli): a CLI whose stderr stays open after it exited (a child
+    # process holding it) must not stall other work while its last output is waited for.
+    import test_cli_translate as one_shot
+
+    monkeypatch.setattr(cli_translate, "codex_mcp_servers_off", lambda: None)
+    r, w = os.pipe()  # stderr that stays open
+    proc = one_shot.FakeProc(["not json"], code=2, stderr=b"")
+    proc.stderr = os.fdopen(r, "rb")
+    monkeypatch.setattr(cli_translate, "_spawn", lambda argv, stdin_text, cwd: proc)
+    ticks = []
+
+    async def ticker():
+        while True:
+            ticks.append(asyncio.get_running_loop().time())
+            await asyncio.sleep(0.05)
+
+    async def go(t):
+        tick = asyncio.ensure_future(ticker())
+        try:
+            with pytest.raises(TranslateError, match="退出码 2"):
+                await tr(t, "codex-cli")
+        finally:
+            tick.cancel()
+        return max(b - a for a, b in zip(ticks, ticks[1:]))
+
+    try:
+        assert run(go) < 0.5  # the 1 s wait for stderr happened in a thread
+    finally:
+        os.close(w)

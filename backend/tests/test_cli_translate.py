@@ -145,7 +145,7 @@ def test_each_call_runs_in_its_own_empty_folder_which_is_removed(cli):
 
 def test_batch_wrapper_is_refused(monkeypatch):
     monkeypatch.setattr(cli_translate.shutil, "which", lambda exe: f"C:/npm/{exe}.CMD")
-    with pytest.raises(TranslateError, match="批处理脚本"):
+    with pytest.raises(TranslateError, match="不是原生可执行文件"):
         translate("codex-cli", {})
 
 

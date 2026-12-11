@@ -230,6 +230,7 @@ class SessionProtocol:
         self._turn_end = turn_end
         self._parse = parse
         self.key: tuple = ()  # settings sent over stdin rather than on the command line
+        self.waits = False  # True: wait for ready() before the first message, even with no handshake
 
     def handshake(self, cwd: str) -> list[str]:
         """Lines to send once the CLI has started; ready() then tells when it has answered."""
@@ -273,8 +274,37 @@ def claude_session(config: dict, system: str) -> tuple[list[str], SessionProtoco
     return args, proto
 
 
+# Tools in agy's "init" event that are left allowed: they end the turn or wait.
+AGY_HARMLESS = frozenset({"finish", "wait", "wait_5_seconds"})
+
+
+class AgyProtocol(SessionProtocol):
+    """agy reports its tools in an "init" event as soon as it starts, before any message. A tool
+    LiveTrans doesn't know is not in AGY_TOOLS, so it isn't denied: then the session doesn't start
+    (fail closed) and the text never reaches agy."""
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.waits = True
+
+    def ready(self, event: dict) -> bool | str:
+        if event.get("event") != "init":
+            self.parse(event)  # raises on an error
+            return False
+        tools = (event.get("init") or {}).get("tools")
+        if not isinstance(tools, list) or not all(isinstance(t, str) for t in tools):
+            raise TranslateError("Antigravity：无法读取它的工具清单")
+        unknown = sorted(set(tools) - set(AGY_TOOLS) - AGY_HARMLESS)
+        if unknown:
+            raise TranslateError(
+                f"Antigravity 有 LiveTrans 不认识的工具（{'、'.join(unknown)}），无法确认已禁用，"
+                "为安全不使用；请更新 LiveTrans 或换用别的服务商"
+            )
+        return True
+
+
 def agy_session(config: dict, system: str) -> tuple[list[str], SessionProtocol]:
-    proto = SessionProtocol(
+    proto = AgyProtocol(
         lambda user: agy_message(system, user),
         agy_message("", COMPACT_PROMPT),  # no instructions in front, or it isn't a command
         lambda e: e.get("event") == "result",
@@ -317,6 +347,7 @@ class CodexProtocol(SessionProtocol):
     def __init__(self, model: str, effort: str, system: str):
         self.model, self.effort, self.system = model, effort, system
         self.key = (model, effort, system)
+        self.waits = True
         self.thread_id = ""
         self.cwd = ""
         self._next_id = 0
@@ -469,10 +500,10 @@ def find_exe(provider: CliProvider) -> str:
     exe = shutil.which(provider.exe)
     if exe is None:
         raise TranslateError(provider.install_hint)
-    if exe.lower().endswith((".cmd", ".bat")):
-        # A batch wrapper (e.g. from npm) runs through cmd.exe, which would interpret characters
-        # of the prompt on the command line: only start real executables.
-        raise TranslateError(f"{provider.name} 是批处理脚本（{os.path.basename(exe)}），不支持；请安装原生版本（.exe）")
+    if sys.platform == "win32" and not exe.lower().endswith(".exe"):
+        # Only real executables: a batch wrapper (e.g. from npm) runs through cmd.exe, which would
+        # interpret characters on the command line, and .vbs/.js/.com and the like run elsewhere.
+        raise TranslateError(f"{provider.name} 不是原生可执行文件（{os.path.basename(exe)}），不支持；请安装原生版本（.exe）")
     return exe
 
 
@@ -528,7 +559,7 @@ async def run_cli(provider_id: str, config: dict, system: str, user: str) -> Asy
     workdir = tempfile.TemporaryDirectory(prefix="livetrans-cli-", ignore_cleanup_errors=True)
     try:
         proc = _spawn([exe, *args], stdin_text, workdir.name)
-    except OSError as e:
+    except (OSError, ValueError) as e:  # ValueError: a NUL in an argument
         workdir.cleanup()
         raise TranslateError(f"无法启动 {provider.name}：{e}") from e
 
@@ -575,8 +606,9 @@ async def run_cli(provider_id: str, config: dict, system: str, user: str) -> Asy
     for t in threads:
         t.start()
 
-    def stderr_tail() -> str:
-        stderr_thread.join(timeout=1.0)  # the CLI has exited: let the rest of stderr arrive
+    async def stderr_tail() -> str:
+        # The CLI has exited: let the rest of stderr arrive (waited for in a thread, not here).
+        await asyncio.to_thread(stderr_thread.join, 1.0)
         return _stderr_tail(bytes(stderr_buf))
 
     deadline = loop.time() + CLI_TIMEOUT
@@ -610,10 +642,10 @@ async def run_cli(provider_id: str, config: dict, system: str, user: str) -> Asy
             raise TranslateError(f"{provider.name} 超过 {int(CLI_TIMEOUT)} 秒没有退出") from e
         finished = True
         if code != 0:
-            err = stderr_tail()
+            err = await stderr_tail()
             raise TranslateError(f"{provider.name} 退出码 {code}" + (f"：{err}" if err else ""))
         if not got_text:
-            err = stderr_tail()
+            err = await stderr_tail()
             raise TranslateError(f"{provider.name} 没有返回译文" + (f"：{err}" if err else ""))
     finally:
         # Timed out, failed, or the client went away (the generator is closed): stop the CLI.
