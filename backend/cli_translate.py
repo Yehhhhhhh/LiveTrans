@@ -1,15 +1,15 @@
 """Translation through a locally installed AI CLI: Claude Code, Codex CLI or Antigravity (agy).
 
-Each translation starts the CLI once in non-interactive mode and reads its streamed JSON output.
-The CLI signs in with its own account (no API key passes through LiveTrans), runs in a fresh empty
-folder with as few tools as it allows, and keeps no session where it can. The text to translate
-comes from speech recognition and is not trusted: it always goes through stdin, never the command
-line.
+The CLI runs in non-interactive mode with streamed JSON output. It signs in with its own account
+(no API key passes through LiveTrans), runs in an empty folder of its own with as few tools as it
+allows, and keeps no session files where it can. The text to translate comes from speech
+recognition and is not trusted: it always goes through stdin, never the command line.
 
-Measured on Windows 11 (2026-12-11), one short sentence, process start included: Claude Code
-(sonnet) about 2-3 s, Codex CLI (gpt-6-luna, effort low) about 4-5 s, Antigravity
-(gemini-4-hydrogen-low) about 6-7 s. A long-running process per CLI would save the start-up time,
-but each one keeps a conversation that grows with every sentence, so every call starts afresh.
+All three stay running and take one sentence after another (cli_session): Claude Code and
+Antigravity in stream-json mode, Codex CLI as its experimental app server. When the app server
+can't be made safe (see codex_mcp_servers_off), Codex is started for each translation instead
+(run_cli, `codex exec`): about 4-5 s per short sentence with gpt-6-luna at effort low (Windows 11,
+2026-12-11), process start included.
 """
 
 from __future__ import annotations
@@ -23,8 +23,10 @@ import subprocess
 import sys
 import tempfile
 import threading
+import tomllib
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
+from pathlib import Path
 
 from translate import TranslateError
 
@@ -35,14 +37,21 @@ STDERR_TAIL = 400
 
 EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 
+# Sent to a running CLI whose conversation has grown long (see cli_session).
+COMPACT_PROMPT = "/compact 只保留：课程主题、已确定的术语及其译法、说话人的用语习惯。不要保留逐句的原文和译文。"
+
 
 @dataclass(frozen=True)
 class CliProvider:
     name: str  # shown in error messages
     exe: str  # command looked up on PATH
-    build: Callable[[dict, str, str], tuple[list[str], str | None]]  # -> (args, stdin text)
     parse: Callable[[dict], str | None]  # one JSON line -> text delta (None: nothing to show)
     install_hint: str
+    # A CLI started once per translation (run_cli): (config, system, user) -> (args, stdin text).
+    build: Callable[[dict, str, str], tuple[list[str], str | None]] | None = None
+    # A CLI that stays running and takes one message after another (cli_session.CliPool):
+    # (config, system) -> (args, protocol for one running process), or None to use build instead.
+    session: Callable[[dict, str], tuple[list[str], SessionProtocol] | None] | None = None
 
 
 def _effort(config: dict) -> str:
@@ -62,7 +71,7 @@ def _model(config: dict) -> str:
     return model
 
 
-def build_claude(config: dict, system: str, user: str) -> tuple[list[str], str | None]:
+def claude_args(config: dict, system: str) -> list[str]:
     args = [
         "-p",
         "--output-format", "stream-json",
@@ -78,7 +87,12 @@ def build_claude(config: dict, system: str, user: str) -> tuple[list[str], str |
         args += ["--model", model]
     if effort := _effort(config):
         args += ["--effort", effort]
-    return args, user
+    return args
+
+
+def claude_message(system: str, user: str) -> str:
+    # The system prompt was given at start (--system-prompt).
+    return json.dumps({"type": "user", "message": {"role": "user", "content": user}}, ensure_ascii=False) + "\n"
 
 
 def parse_claude(event: dict) -> str | None:
@@ -155,21 +169,26 @@ AGY_TOOLS = (
 AGY_SETTINGS = json.dumps({"permissions": {"deny": [f"{t}(*)" for t in AGY_TOOLS]}})
 
 
-def build_agy(config: dict, system: str, user: str) -> tuple[list[str], str | None]:
-    # The prompt goes through stdin as one stream-json message; "-p=" (empty) turns on print mode.
+def agy_args(config: dict) -> list[str]:
+    # Messages go through stdin in stream-json; "-p=" (empty) turns on print mode.
     args = [
         "--input-format", "stream-json",
         "--output-format", "stream-json",
         "-p=",
         "--settings", AGY_SETTINGS,
-        "--print-timeout", f"{int(CLI_TIMEOUT)}s",
     ]
     if model := _model(config):
         args += ["--model", model]
     if effort := _effort(config):
         args += ["--effort", effort]
-    message = {"event": "user", "message": {"role": "user", "content": f"{system}\n\n{user}"}}
-    return args, json.dumps(message, ensure_ascii=False) + "\n"
+    return args
+
+
+def agy_message(system: str, user: str) -> str:
+    # No system prompt option: the instructions go first in every message.
+    content = f"{system}\n\n{user}" if system else user
+    message = {"event": "user", "message": {"role": "user", "content": content}}
+    return json.dumps(message, ensure_ascii=False) + "\n"
 
 
 def parse_agy(event: dict) -> str | None:
@@ -190,20 +209,302 @@ def parse_agy(event: dict) -> str | None:
     return None
 
 
+class SessionUnsafe(TranslateError):
+    """The CLI can't be run as a session with the isolation it needs (use run_cli instead)."""
+
+
+class SessionProtocol:
+    """How one running CLI takes messages on stdin and answers on stdout (see cli_session).
+
+    The default: one stream-json line per message, no state (Claude Code, Antigravity)."""
+
+    def __init__(
+        self,
+        message: Callable[[str], str],
+        compact: str,
+        turn_end: Callable[[dict], bool],
+        parse: Callable[[dict], str | None],
+    ):
+        self._message = message
+        self._compact = compact
+        self._turn_end = turn_end
+        self._parse = parse
+        self.key: tuple = ()  # settings sent over stdin rather than on the command line
+        self.waits = False  # True: wait for ready() before the first message, even with no handshake
+
+    def handshake(self, cwd: str) -> list[str]:
+        """Lines to send once the CLI has started; ready() then tells when it has answered."""
+        return []
+
+    def ready(self, event: dict) -> bool | str:
+        """True once the CLI is ready for messages, False to keep waiting, or a line to send next.
+        Raises SessionUnsafe if the CLI must not be used as a session."""
+        return True
+
+    def message(self, user: str) -> str:
+        return self._message(user)
+
+    def compact(self) -> str:
+        return self._compact
+
+    def turn_end(self, event: dict) -> bool:
+        return self._turn_end(event)
+
+    def parse(self, event: dict) -> str | None:
+        """A text delta, or None; raises TranslateError on an error."""
+        return self._parse(event)
+
+    def check(self, event: dict) -> None:
+        """Raise TranslateError on an event that means the session must not be used any more."""
+
+    def respond(self, event: dict) -> str | None:
+        """The answer to a request from the CLI, if the event is one."""
+        return None
+
+
+def claude_session(config: dict, system: str) -> tuple[list[str], SessionProtocol]:
+    # One stream-json user message per line on stdin, one turn each, until stdin closes.
+    args = claude_args(config, system) + ["--input-format", "stream-json"]
+    proto = SessionProtocol(
+        lambda user: claude_message(system, user),
+        claude_message("", COMPACT_PROMPT),
+        lambda e: e.get("type") == "result",
+        parse_claude,
+    )
+    return args, proto
+
+
+# Tools in agy's "init" event that are left allowed: they end the turn or wait.
+AGY_HARMLESS = frozenset({"finish", "wait", "wait_5_seconds"})
+
+
+class AgyProtocol(SessionProtocol):
+    """agy reports its tools in an "init" event as soon as it starts, before any message. A tool
+    LiveTrans doesn't know is not in AGY_TOOLS, so it isn't denied: then the session doesn't start
+    (fail closed) and the text never reaches agy."""
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.waits = True
+
+    def ready(self, event: dict) -> bool | str:
+        if event.get("event") != "init":
+            self.parse(event)  # raises on an error
+            return False
+        tools = (event.get("init") or {}).get("tools")
+        if not isinstance(tools, list) or not all(isinstance(t, str) for t in tools):
+            raise TranslateError("Antigravity：无法读取它的工具清单")
+        unknown = sorted(set(tools) - set(AGY_TOOLS) - AGY_HARMLESS)
+        if unknown:
+            raise TranslateError(
+                f"Antigravity 有 LiveTrans 不认识的工具（{'、'.join(unknown)}），无法确认已禁用，"
+                "为安全不使用；请更新 LiveTrans 或换用别的服务商"
+            )
+        return True
+
+
+def agy_session(config: dict, system: str) -> tuple[list[str], SessionProtocol]:
+    proto = AgyProtocol(
+        lambda user: agy_message(system, user),
+        agy_message("", COMPACT_PROMPT),  # no instructions in front, or it isn't a command
+        lambda e: e.get("event") == "result",
+        parse_agy,
+    )
+    return agy_args(config), proto
+
+
+# Codex's app server (experimental): JSON-RPC over stdin/stdout, one thread per process.
+# Unlike `codex exec` it has no --ignore-user-config, so the user's config is loaded: the MCP
+# servers in ~/.codex/config.toml (mail, calendar...) are switched off one by one by name, the
+# other tools by feature flag. Before the thread starts (and with it any MCP server), the config
+# Codex ended up with, from every source it reads, is checked (CodexProtocol.verify); if anything
+# is left on, Codex runs as `codex exec --ignore-user-config` instead. Should an MCP server start
+# anyway, the session is stopped (CodexProtocol.check).
+CODEX_FEATURES_OFF = (
+    "apps", "browser_use", "browser_use_external", "computer_use", "image_generation", "hooks",
+    "plugins", "remote_plugin", "shell_tool", "multi_agent", "in_app_browser", "goals", "memories",
+)
+CODEX_MCP_NAME = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+def codex_mcp_servers_off() -> list[str] | None:
+    """-c options that switch off every MCP server in the user's Codex config; None if that can't
+    be done safely (a name that can't be written as a bare key, a config that doesn't parse)."""
+    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    try:
+        with open(home / "config.toml", "rb") as f:
+            servers = tomllib.load(f).get("mcp_servers") or {}
+    except FileNotFoundError:
+        return []
+    except (OSError, tomllib.TOMLDecodeError):
+        return None
+    if not isinstance(servers, dict) or not all(CODEX_MCP_NAME.match(n) for n in servers):
+        return None
+    return [a for n in servers for a in ("-c", f"mcp_servers.{n}.enabled=false")]
+
+
+class CodexProtocol(SessionProtocol):
+    def __init__(self, model: str, effort: str, system: str):
+        self.model, self.effort, self.system = model, effort, system
+        self.key = (model, effort, system)
+        self.waits = True
+        self.thread_id = ""
+        self.cwd = ""
+        self._next_id = 0
+        self._waiting = 0  # id of the request whose error would end the turn
+        self._config_read = 0  # id of the config/read request
+
+    def _request(self, method: str, params: dict) -> str:
+        self._next_id += 1
+        self._waiting = self._next_id
+        return json.dumps({"jsonrpc": "2.0", "id": self._next_id, "method": method, "params": params}, ensure_ascii=False) + "\n"
+
+    def handshake(self, cwd: str) -> list[str]:
+        self.cwd = cwd
+        init = self._request("initialize", {"clientInfo": {"name": "livetrans", "version": "1"}})
+        initialized = json.dumps({"jsonrpc": "2.0", "method": "initialized"}) + "\n"
+        read = self._request("config/read", {"cwd": cwd})
+        self._config_read = self._next_id
+        return [init, initialized, read]
+
+    @staticmethod
+    def verify(config: object) -> str:
+        """Why the effective config is not safe to run translations with ("" if it is)."""
+        if not isinstance(config, dict):
+            return "无法读取配置"
+        if config.get("profile"):
+            return f"使用了 profile {config.get('profile')}"
+        servers = config.get("mcp_servers") or {}
+        if not isinstance(servers, dict):
+            return "无法读取 MCP 服务器配置"
+        on = [n for n, v in servers.items() if not (isinstance(v, dict) and v.get("enabled") is False)]
+        if on:
+            return "仍启用 MCP 服务器 " + "、".join(map(str, on))
+        features = config.get("features")
+        if not isinstance(features, dict):
+            return "无法读取功能开关"
+        on = [f for f in CODEX_FEATURES_OFF if features.get(f) is not False]
+        if on:
+            return "未能关闭 " + "、".join(on)
+        expected = {"web_search": "disabled", "sandbox_mode": "read-only", "approval_policy": "never"}
+        wrong = [k for k, v in expected.items() if config.get(k) != v]
+        if wrong:
+            return "设置未生效：" + "、".join(wrong)
+        return ""
+
+    def _thread_start(self) -> str:
+        params = {
+            "cwd": self.cwd,
+            "ephemeral": True,  # keep no session files
+            "sandbox": "read-only",
+            "approvalPolicy": "never",
+            "baseInstructions": self.system,  # in place of Codex's own instructions
+        }
+        if self.model:
+            params["model"] = self.model
+        return self._request("thread/start", params)
+
+    def ready(self, event: dict) -> bool | str:
+        self.parse(event)  # raises on an error
+        if event.get("id") != self._waiting or "method" in event:
+            return False
+        result = event.get("result")
+        if not isinstance(result, dict):
+            raise TranslateError("Codex：无法识别的回应")
+        if self._waiting == self._config_read:
+            if reason := self.verify(result.get("config")):
+                raise SessionUnsafe(f"Codex app-server 不够安全（{reason}）")
+            return self._thread_start()
+        thread = result.get("thread")
+        self.thread_id = thread.get("id") if isinstance(thread, dict) else ""
+        if not self.thread_id or not isinstance(self.thread_id, str):
+            raise TranslateError("Codex：没有返回会话编号")
+        return True
+
+    def message(self, user: str) -> str:
+        params = {"threadId": self.thread_id, "input": [{"type": "text", "text": user}]}
+        if self.effort:
+            params["effort"] = self.effort
+        return self._request("turn/start", params)
+
+    def compact(self) -> str:
+        return self._request("thread/compact/start", {"threadId": self.thread_id})
+
+    def turn_end(self, event: dict) -> bool:
+        if event.get("method") == "turn/completed":
+            return True
+        return event.get("id") == self._waiting and "error" in event and "method" not in event
+
+    def parse(self, event: dict) -> str | None:
+        method = event.get("method")
+        if method == "item/agentMessage/delta":
+            return (event.get("params") or {}).get("delta") or None
+        if method == "turn/completed":
+            turn = (event.get("params") or {}).get("turn") or {}
+            if turn.get("status") not in ("completed", None):
+                err = turn.get("error")
+                if isinstance(err, dict):
+                    err = err.get("message")
+                raise TranslateError(f"Codex：{str(err or turn.get('status'))[:300]}")
+        elif method is None and "error" in event:
+            err = event.get("error") or {}
+            raise TranslateError(f"Codex：{str(err.get('message') if isinstance(err, dict) else err)[:300]}")
+        return None
+
+    def check(self, event: dict) -> None:
+        # Every MCP server in the user's config was switched off: one starting means one got past.
+        if event.get("method") == "mcpServer/startupStatus/updated":
+            name = (event.get("params") or {}).get("name")
+            raise TranslateError(f"Codex 启动了 MCP 服务器 {name}，为安全已停止；请检查 ~/.codex/config.toml")
+
+    def respond(self, event: dict) -> str | None:
+        if "id" in event and event.get("method"):
+            # Approvals and the like: refuse (with approvals off there should be none).
+            reply = {"jsonrpc": "2.0", "id": event["id"], "error": {"code": -32601, "message": "not supported"}}
+            return json.dumps(reply) + "\n"
+        return None
+
+
+def codex_session(config: dict, system: str) -> tuple[list[str], SessionProtocol] | None:
+    model = _model(config)
+    mcp_off = codex_mcp_servers_off()
+    if mcp_off is None:
+        return None  # `codex exec --ignore-user-config` once per translation instead
+    args = ["app-server", "-c", 'web_search="disabled"', "-c", 'sandbox_mode="read-only"', "-c", 'approval_policy="never"']
+    for feature in CODEX_FEATURES_OFF:
+        args += ["--disable", feature]
+    return args + mcp_off, CodexProtocol(model, _effort(config), system)
+
+
 PROVIDERS: dict[str, CliProvider] = {
     "claude-cli": CliProvider(
-        "Claude Code", "claude", build_claude, parse_claude,
+        "Claude Code", "claude", parse_claude,
         "未找到 claude 命令，请先安装 Claude Code 并登录",
+        session=claude_session,
     ),
     "codex-cli": CliProvider(
-        "Codex CLI", "codex", build_codex, parse_codex,
+        "Codex CLI", "codex", parse_codex,
         "未找到 codex 命令，请先安装 Codex CLI 并登录",
+        build=build_codex,
+        session=codex_session,
     ),
     "agy-cli": CliProvider(
-        "Antigravity", "agy", build_agy, parse_agy,
+        "Antigravity", "agy", parse_agy,
         "未找到 agy 命令，请先安装 Antigravity CLI 并登录",
+        session=agy_session,
     ),
 }
+
+
+def find_exe(provider: CliProvider) -> str:
+    exe = shutil.which(provider.exe)
+    if exe is None:
+        raise TranslateError(provider.install_hint)
+    if sys.platform == "win32" and not exe.lower().endswith(".exe"):
+        # Only real executables: a batch wrapper (e.g. from npm) runs through cmd.exe, which would
+        # interpret characters on the command line, and .vbs/.js/.com and the like run elsewhere.
+        raise TranslateError(f"{provider.name} 不是原生可执行文件（{os.path.basename(exe)}），不支持；请安装原生版本（.exe）")
+    return exe
 
 
 def _kill_tree(proc: subprocess.Popen) -> None:
@@ -245,15 +546,9 @@ def _spawn(argv: list[str], stdin_text: str | None, cwd: str) -> subprocess.Pope
 
 
 async def run_cli(provider_id: str, config: dict, system: str, user: str) -> AsyncIterator[str]:
-    """Yield the translation's text deltas as the CLI streams them."""
+    """Start the CLI for one translation (Codex) and yield its text deltas as it streams them."""
     provider = PROVIDERS[provider_id]
-    exe = shutil.which(provider.exe)
-    if exe is None:
-        raise TranslateError(provider.install_hint)
-    if exe.lower().endswith((".cmd", ".bat")):
-        # A batch wrapper (e.g. from npm) runs through cmd.exe, which would interpret characters
-        # of the prompt on the command line: only start real executables.
-        raise TranslateError(f"{provider.name} 是批处理脚本（{os.path.basename(exe)}），不支持；请安装原生版本（.exe）")
+    exe = find_exe(provider)
     args, stdin_text = provider.build(config, system, user)
 
     loop = asyncio.get_running_loop()
@@ -264,7 +559,7 @@ async def run_cli(provider_id: str, config: dict, system: str, user: str) -> Asy
     workdir = tempfile.TemporaryDirectory(prefix="livetrans-cli-", ignore_cleanup_errors=True)
     try:
         proc = _spawn([exe, *args], stdin_text, workdir.name)
-    except OSError as e:
+    except (OSError, ValueError) as e:  # ValueError: a NUL in an argument
         workdir.cleanup()
         raise TranslateError(f"无法启动 {provider.name}：{e}") from e
 
@@ -311,8 +606,9 @@ async def run_cli(provider_id: str, config: dict, system: str, user: str) -> Asy
     for t in threads:
         t.start()
 
-    def stderr_tail() -> str:
-        stderr_thread.join(timeout=1.0)  # the CLI has exited: let the rest of stderr arrive
+    async def stderr_tail() -> str:
+        # The CLI has exited: let the rest of stderr arrive (waited for in a thread, not here).
+        await asyncio.to_thread(stderr_thread.join, 1.0)
         return _stderr_tail(bytes(stderr_buf))
 
     deadline = loop.time() + CLI_TIMEOUT
@@ -346,10 +642,10 @@ async def run_cli(provider_id: str, config: dict, system: str, user: str) -> Asy
             raise TranslateError(f"{provider.name} 超过 {int(CLI_TIMEOUT)} 秒没有退出") from e
         finished = True
         if code != 0:
-            err = stderr_tail()
+            err = await stderr_tail()
             raise TranslateError(f"{provider.name} 退出码 {code}" + (f"：{err}" if err else ""))
         if not got_text:
-            err = stderr_tail()
+            err = await stderr_tail()
             raise TranslateError(f"{provider.name} 没有返回译文" + (f"：{err}" if err else ""))
     finally:
         # Timed out, failed, or the client went away (the generator is closed): stop the CLI.
@@ -365,7 +661,7 @@ def _close(pipe) -> None:
         return
     try:
         pipe.close()
-    except (OSError, ValueError):
+    except (OSError, ValueError, RuntimeError):
         pass
 
 

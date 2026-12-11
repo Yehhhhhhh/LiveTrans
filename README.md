@@ -89,18 +89,26 @@
 
 | 服务商 | 命令 | 默认模型 | 可选 |
 |---|---|---|---|
-| Claude Code（本机 CLI） | `claude -p` | `sonnet`，effort `low` | 模型填别名（`haiku`、`sonnet`、`opus`）或完整模型名；effort 留空则用 CLI 默认 |
-| Codex CLI（本机 CLI） | `codex exec` | `gpt-6-luna`，推理强度 `low` | 任何 Codex 可用的模型名；推理强度可选 `none`（最快） |
-| Antigravity（本机 CLI） | `agy -p` | `gemini-4-hydrogen-low` | `agy models` 列出的任何模型，模型名本身带思考强度 |
+| Claude Code（本机 CLI） | `claude -p`（常驻） | `sonnet`，effort `low` | 模型填别名（`haiku`、`sonnet`、`opus`）或完整模型名；effort 留空则用 CLI 默认 |
+| Codex CLI（本机 CLI） | `codex app-server`（常驻，实验性） | `gpt-6-luna`，推理强度 `low` | 任何 Codex 可用的模型名；推理强度可选 `none`（最快） |
+| Antigravity（本机 CLI） | `agy -p`（常驻） | `gemini-4-hydrogen-low` | `agy models` 列出的任何模型，模型名本身带思考强度 |
 
 模型名留空时用各 CLI 自己的默认模型。
 
-- 每句启动一次 CLI（非交互模式），读取它的流式输出；同时最多 2 句。2026-12-11 在本机实测一句话（含进程启动）：Claude Code `sonnet` 首字约 2 s、共约 3 s；Codex CLI `gpt-6-luna` 约 4–5 s（一次性给出整句，不逐字）；Antigravity `gemini-4-hydrogen-low` 约 6–7 s。比直接调 API 慢 1–3 秒，延迟敏感时建议关闭「提前翻译」，它会让 CLI 调用次数增加数倍。
-- 待翻译的文字来自语音识别，不可信，所以一律经 stdin 传给 CLI，不放进命令行参数。为安全起见，每次调用在一个新建的空临时目录里运行，结束后删除：
+- **三家都常驻运行**：第一句时启动，之后每句都发给同一个进程，省掉每句 1–3 秒的启动时间。最终译文最多同时翻 2 句，加上提前翻译，每种设置最多同时开 3 个进程；闲置 5 分钟的进程会被关掉，换模型后旧进程也会关掉。
+- **上下文过长时自动压缩**：常驻进程保留着对话，每句都会让它变长。自上次压缩以来收发的文字超过 30000 字时，LiveTrans 让它压缩（Claude Code 和 Antigravity 用 `/compact`，Codex 用 app-server 的 `thread/compact/start`），只保留课程主题、已确定的术语译法和说话人的用语习惯（压缩期间这个进程不接新句子，由别的进程接手）。每句仍自带上下文和术语表，译文不依赖压缩后留下什么。压缩失败的进程直接关掉，下一句启动新的。
+- **Codex 用的是实验性的 app-server**（`codex exec` 不能常驻）。它的接口以后可能变化；如果某个 Codex 版本改坏了，可以暂时换用别的服务商。app-server 没有 `--ignore-user-config`，会读取 `~/.codex/config.toml`，所以 LiveTrans 启动时：
+  - 按名字逐个关掉配置里的 MCP 服务器（`-c mcp_servers.<名字>.enabled=false`），并关闭 shell、插件、hook、应用连接、浏览器、电脑操控、生图和联网搜索；会话不保存（`ephemeral`），只读沙箱，不允许审批。
+  - **启动会话之前先核对**：用 app-server 的 `config/read` 读出 Codex 最终生效的配置（合并了用户配置、系统配置 `C:\ProgramData\OpenAI\Codex\config.toml`、profile 等所有来源），只有每个 MCP 服务器都已关闭、上述功能开关都已关闭、联网搜索关闭、只读沙箱、不允许审批、没有使用 profile 时才开始会话（MCP 服务器在会话开始时才启动）。有任何一项不满足，就退回每句启动一次 `codex exec --ignore-user-config`（每句约 4–5 s，不逐字输出），服务日志里会写明原因。
+  - 配置文件读不了，或 MCP 服务器的名字含空格、引号等无法这样关掉的字符时，同样退回 `codex exec`。
+  - 万一会话开始后仍有 MCP 服务器启动，立即结束这个进程并报错（这是事后补救，真正的防线是上面的核对）。
+- 2026-12-11 在本机实测一句话（首字 / 共计）：Claude Code `sonnet` 常驻后约 0.6–1 s / 1 s（第一句含启动约 1–2 s）；Antigravity `gemini-4-hydrogen-low` 常驻后约 2 s / 2 s（第一句约 4 s）；Codex `gpt-6-luna` 常驻后约 0.5–0.9 s / 0.8–1.1 s，并且逐字输出（第一句约 2.6 s）。压缩一次：Claude Code 约 8 s，Antigravity 约 4 s，Codex 约 2.5 s。
+- 待翻译的文字来自语音识别，不可信，所以一律经 stdin 传给 CLI，不放进命令行参数。为安全起见，每个进程在一个新建的空临时目录里运行，进程结束后删除：
   - Claude Code：关闭全部工具，不加载用户设置、hook 和 MCP，不保存会话。
-  - Codex：只读沙箱，不加载 `~/.codex/config.toml`，关闭联网搜索、浏览器、生图和应用连接，不保存会话；它的只读 shell 无法关闭，理论上仍可能被语音里的指令诱导去读本机文件（实测时模型拒绝了）。
-  - Antigravity：没有关闭工具的开关，LiveTrans 用 `--settings` 拒绝了它的全部文件、命令、浏览器和 MCP 工具（实测拒绝后读不到本机文件）；但联网搜索 `search_web` 不受这个列表控制，仍可能被调用。它还会保存每次的会话（可用 `agy conversations clean` 清理），并消耗 Gemini 额度。
-- 超过 90 秒没完成的翻译会被中止并结束 CLI 进程；CLI 未安装、未登录、模型名无效等错误会显示在页面上方。
+  - Codex：见上一条。关闭 shell 后它仍有 `apply_patch`（在只读沙箱里不能写文件）和查看图片的工具；实测让它读本机文件时读不到。退回 `codex exec` 时则相反：不加载用户配置，但只读 shell 关不掉，理论上仍可能被语音里的指令诱导去读本机文件（实测时模型拒绝了）。
+  - Antigravity：没有关闭工具的开关，LiveTrans 用 `--settings` 拒绝了它的全部文件、命令、浏览器和 MCP 工具（实测拒绝后读不到本机文件）。这份拒绝清单是按 agy 1.5.29 的工具写的：每次启动后、发送任何文字之前，LiveTrans 会核对 agy 报告的工具清单，出现不认识的工具（例如 agy 升级后新增的）就不使用并报错，需要更新 LiveTrans 后才能继续用 Antigravity；但联网搜索 `search_web` 不受这个列表控制，仍可能被调用。它还会保存会话（每个进程一个，可用 `agy conversations clean` 清理），并消耗 Gemini 额度。
+  - 常驻带来的风险：如果语音里混进诱导性指令，它会留在对话里，影响同一进程之后的句子，直到压缩或进程关闭。
+- 超过 90 秒没完成的翻译会被中止并结束 CLI 进程；CLI 未安装、未登录、模型名无效、进程意外退出等错误会显示在页面上方。常驻进程在两句之间退出时，下一句会自动换一个新进程重试一次。
 
 ## 本地翻译（Ollama）
 
@@ -288,6 +296,7 @@ backend/alignatt.py    实验：PyTorch Whisper + AlignAtt 同传解码（依赖
 backend/assembly.py    AssemblyAI 流式识别（云端识别引擎）
 backend/translate.py   OpenAI 兼容接口 / Claude / Ollama 本地模型
 backend/cli_translate.py 本机 AI 命令行工具翻译：Claude Code / Codex CLI / Antigravity
+backend/cli_session.py 常驻的 CLI 进程池：复用、压缩上下文、闲置关闭
 backend/guard.py       只放行本页面的请求：检查 Host / Origin，挡住其他网站和 DNS 重绑定
 backend/winfo.py       由窗口句柄查程序名、窗口标题和图标（Windows API）
 backend/tests/         pytest 单元测试（依赖见 requirements-dev.txt）
