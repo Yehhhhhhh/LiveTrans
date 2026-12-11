@@ -1,12 +1,14 @@
 """Translation through a locally installed AI CLI: Claude Code, Codex CLI or Antigravity (agy).
 
 Each translation starts the CLI once in non-interactive mode and reads its streamed JSON output.
-The CLI signs in with its own account (no API key passes through LiveTrans), runs in an empty
-scratch folder with as few tools as it allows, and keeps no session where it can.
+The CLI signs in with its own account (no API key passes through LiveTrans), runs in a fresh empty
+folder with as few tools as it allows, and keeps no session where it can. The text to translate
+comes from speech recognition and is not trusted: it always goes through stdin, never the command
+line.
 
 Measured on Windows 11 (2026-12-11), one short sentence, process start included: Claude Code
 (sonnet) about 2-3 s, Codex CLI (gpt-6-luna, effort low) about 4-5 s, Antigravity
-(gemini-4-hydrogen-low) about 5 s. A long-running process per CLI would save the start-up time,
+(gemini-4-hydrogen-low) about 6-7 s. A long-running process per CLI would save the start-up time,
 but each one keeps a conversation that grows with every sentence, so every call starts afresh.
 """
 
@@ -28,8 +30,6 @@ from translate import TranslateError
 
 # Seconds a translation may take, process start included, before the CLI is stopped.
 CLI_TIMEOUT = 90.0
-# A Windows command line holds at most 32767 characters; agy takes its prompt only as an argument.
-MAX_ARG_PROMPT = 30000
 # How much of the CLI's stderr an error message quotes.
 STDERR_TAIL = 400
 
@@ -103,6 +103,12 @@ def build_codex(config: dict, system: str, user: str) -> tuple[list[str], str | 
         "--skip-git-repo-check",
         "-s", "read-only",
         "-c", 'approval_policy="never"',
+        # Codex can't switch its read-only shell off; the other tools it can.
+        "-c", 'web_search="disabled"',
+        "--disable", "apps",
+        "--disable", "browser_use",
+        "--disable", "browser_use_external",
+        "--disable", "image_generation",
         "--color", "never",
     ]
     if model := _model(config):
@@ -128,18 +134,42 @@ def parse_codex(event: dict) -> str | None:
     return None
 
 
+# Antigravity has no switch to turn its tools off, but denies the ones named in "permissions".
+# Its tools in agy 1.5.29 (the "init" event lists them); read_file / write_file / edit_file are
+# denied as well, as the names it reports when it reads or writes a file. "finish" ends a turn.
+# search_web is not affected by the list; with the file tools gone it has nothing local to send.
+AGY_TOOLS = (
+    "ask_custom_permission ask_permission ask_question browser_click_element browser_drag_pixel_to_pixel "
+    "browser_get_dom browser_get_network_request browser_input browser_list_network_requests "
+    "browser_mouse_down browser_mouse_up browser_move_mouse browser_press_key browser_refresh_page "
+    "browser_resize_window browser_scroll browser_scroll_dom browser_select_option browser_subagent "
+    "call_mcp_tool capture_browser_console_logs capture_browser_screenshot click_browser_pixel "
+    "command_status define_subagent delete_knowledge execute_browser_javascript find_by_name "
+    "generate_image grep_search invoke_subagent list_browser_pages list_dir list_permissions "
+    "list_plugin_accounts list_resources manage_inbox manage_subagents manage_task "
+    "multi_replace_file_content notebook_edit notebook_execution open_browser_url read_browser_page "
+    "read_resource read_url_content replace_file_content run_command run_workflow schedule "
+    "search_marketplace search_web sed_file send_command_input send_message view_file write_to_file "
+    "read_file write_file edit_file"
+).split()
+AGY_SETTINGS = json.dumps({"permissions": {"deny": [f"{t}(*)" for t in AGY_TOOLS]}})
+
+
 def build_agy(config: dict, system: str, user: str) -> tuple[list[str], str | None]:
-    prompt = f"{system}\n\n{user}"
-    if len(prompt) > MAX_ARG_PROMPT:
-        raise TranslateError("内容过长，Antigravity 无法接收（请减少术语表或上下文句数）")
-    # agy reads no prompt from stdin; "-p=<prompt>" keeps a prompt starting with "-" from
-    # being read as an option.
-    args = [f"-p={prompt}", "--output-format", "stream-json", "--print-timeout", f"{int(CLI_TIMEOUT)}s"]
+    # The prompt goes through stdin as one stream-json message; "-p=" (empty) turns on print mode.
+    args = [
+        "--input-format", "stream-json",
+        "--output-format", "stream-json",
+        "-p=",
+        "--settings", AGY_SETTINGS,
+        "--print-timeout", f"{int(CLI_TIMEOUT)}s",
+    ]
     if model := _model(config):
         args += ["--model", model]
     if effort := _effort(config):
         args += ["--effort", effort]
-    return args, None
+    message = {"event": "user", "message": {"role": "user", "content": f"{system}\n\n{user}"}}
+    return args, json.dumps(message, ensure_ascii=False) + "\n"
 
 
 def parse_agy(event: dict) -> str | None:
@@ -176,32 +206,30 @@ PROVIDERS: dict[str, CliProvider] = {
 }
 
 
-def _workdir() -> str:
-    """An empty folder for the CLIs to run in, so they see no project files."""
-    path = os.path.join(tempfile.gettempdir(), "livetrans-cli")
-    os.makedirs(path, exist_ok=True)
-    return path
-
-
 def _kill_tree(proc: subprocess.Popen) -> None:
     if proc.poll() is not None:
         return
     if sys.platform == "win32":
         # The CLIs may start helper processes; /T stops those too.
-        subprocess.run(
-            ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            creationflags=subprocess.CREATE_NO_WINDOW,
-            check=False,
-        )
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+                check=False,
+                timeout=5,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            pass
     try:
         proc.kill()
-    except OSError:
+        proc.wait(timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
         pass
 
 
-def _spawn(argv: list[str], stdin_text: str | None) -> subprocess.Popen:
+def _spawn(argv: list[str], stdin_text: str | None, cwd: str) -> subprocess.Popen:
     """Start the CLI (a seam for tests)."""
     kwargs = {}
     if sys.platform == "win32":
@@ -211,7 +239,7 @@ def _spawn(argv: list[str], stdin_text: str | None) -> subprocess.Popen:
         stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        cwd=_workdir(),
+        cwd=cwd,
         **kwargs,
     )
 
@@ -231,9 +259,13 @@ async def run_cli(provider_id: str, config: dict, system: str, user: str) -> Asy
     loop = asyncio.get_running_loop()
     queue: asyncio.Queue = asyncio.Queue()
     stderr_buf = bytearray()
+    # A fresh empty folder per call: the CLI sees no project files, and nothing one call might
+    # leave there reaches the next.
+    workdir = tempfile.TemporaryDirectory(prefix="livetrans-cli-", ignore_cleanup_errors=True)
     try:
-        proc = _spawn([exe, *args], stdin_text)
+        proc = _spawn([exe, *args], stdin_text, workdir.name)
     except OSError as e:
+        workdir.cleanup()
         raise TranslateError(f"无法启动 {provider.name}：{e}") from e
 
     # Pipes are read in threads: this works on any event loop, and stderr can't fill up and
@@ -249,8 +281,9 @@ async def run_cli(provider_id: str, config: dict, system: str, user: str) -> Asy
             for line in proc.stdout:
                 put(line)
         except (OSError, ValueError):
-            pass  # the pipe was closed under us (the CLI was stopped)
+            pass  # the pipe broke (the CLI was stopped)
         finally:
+            _close(proc.stdout)
             put(None)
 
     def read_stderr() -> None:
@@ -260,19 +293,27 @@ async def run_cli(provider_id: str, config: dict, system: str, user: str) -> Asy
                 del stderr_buf[: max(0, len(stderr_buf) - 4 * STDERR_TAIL)]
         except (OSError, ValueError):
             pass
+        finally:
+            _close(proc.stderr)
 
     def write_stdin() -> None:
         try:
             proc.stdin.write(stdin_text.encode("utf-8"))
-            proc.stdin.close()
-        except OSError:
+        except (OSError, ValueError):
             pass  # the CLI exited early; its exit code and stderr tell why
+        finally:
+            _close(proc.stdin)
 
-    threads = [threading.Thread(target=read_stdout, daemon=True), threading.Thread(target=read_stderr, daemon=True)]
+    stderr_thread = threading.Thread(target=read_stderr, daemon=True)
+    threads = [threading.Thread(target=read_stdout, daemon=True), stderr_thread]
     if stdin_text is not None:
         threads.append(threading.Thread(target=write_stdin, daemon=True))
     for t in threads:
         t.start()
+
+    def stderr_tail() -> str:
+        stderr_thread.join(timeout=1.0)  # the CLI has exited: let the rest of stderr arrive
+        return _stderr_tail(bytes(stderr_buf))
 
     deadline = loop.time() + CLI_TIMEOUT
     got_text = False
@@ -305,18 +346,30 @@ async def run_cli(provider_id: str, config: dict, system: str, user: str) -> Asy
             raise TranslateError(f"{provider.name} 超过 {int(CLI_TIMEOUT)} 秒没有退出") from e
         finished = True
         if code != 0:
-            err = _stderr_tail(stderr_buf)
+            err = stderr_tail()
             raise TranslateError(f"{provider.name} 退出码 {code}" + (f"：{err}" if err else ""))
         if not got_text:
-            err = _stderr_tail(stderr_buf)
+            err = stderr_tail()
             raise TranslateError(f"{provider.name} 没有返回译文" + (f"：{err}" if err else ""))
     finally:
         # Timed out, failed, or the client went away (the generator is closed): stop the CLI.
         if not finished:
             await asyncio.to_thread(_kill_tree, proc)
+        # The threads close the pipes they use once the CLI is gone (closing one here could block
+        # on a read in progress).
+        workdir.cleanup()
 
 
-def _stderr_tail(buf: bytearray) -> str:
-    text = bytes(buf).decode("utf-8", "replace").strip()
+def _close(pipe) -> None:
+    if pipe is None:
+        return
+    try:
+        pipe.close()
+    except (OSError, ValueError):
+        pass
+
+
+def _stderr_tail(data: bytes) -> str:
+    text = data.decode("utf-8", "replace").strip()
     lines = [ln for ln in text.splitlines() if ln.strip()]
     return " / ".join(lines)[-STDERR_TAIL:]

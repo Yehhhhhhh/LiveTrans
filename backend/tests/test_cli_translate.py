@@ -37,7 +37,9 @@ def cli(monkeypatch):
     state = {"proc": FakeProc()}
     monkeypatch.setattr(cli_translate.shutil, "which", lambda exe: f"C:/bin/{exe}.exe")
 
-    def spawn(argv, stdin_text):
+    def spawn(argv, stdin_text, cwd):
+        assert os.path.isdir(cwd) and not os.listdir(cwd)
+        state.setdefault("cwds", []).append(cwd)
         calls.append((argv, stdin_text))
         return state["proc"]
 
@@ -124,7 +126,7 @@ def test_codex_turn_failed(cli):
         translate("codex-cli", {})
 
 
-def test_agy_cli_prompt_is_one_argument(cli):
+def test_agy_cli_prompt_goes_through_stdin_and_tools_are_denied(cli):
     calls, state = cli
     state["proc"] = FakeProc([
         {"event": "init"},
@@ -133,12 +135,42 @@ def test_agy_cli_prompt_is_one_argument(cli):
         {"event": "step_update", "step_update": {"step_type": "agent_response", "text_delta": "很低。\n"}},
         {"event": "result", "result": {"status": "SUCCESS", "response": "那么，很低。\n"}},
     ])
-    out = translate("agy-cli", {"model": "gemini-4-hydrogen-low"}, text="-allora")
+    out = translate("agy-cli", {"model": "gemini-4-hydrogen-low"}, text='-allora "x" \\ --model y')
     assert out == "那么，很低。"
     argv, stdin = calls[0]
-    assert stdin is None
-    assert argv[1].startswith("-p=你是一名专业的同声传译员") and argv[1].endswith("-allora")
+    assert "-p=" in argv
+    assert argv[argv.index("--input-format") + 1] == "stream-json"
     assert argv[argv.index("--model") + 1] == "gemini-4-hydrogen-low"
+    assert not any("allora" in a for a in argv)
+    msg = json.loads(stdin)
+    assert msg["event"] == "user" and msg["message"]["role"] == "user"
+    assert msg["message"]["content"].startswith("你是一名专业的同声传译员")
+    assert msg["message"]["content"].endswith('-allora "x" \\ --model y')
+    deny = json.loads(argv[argv.index("--settings") + 1])["permissions"]["deny"]
+    for tool in ("read_file", "view_file", "write_to_file", "run_command", "read_url_content", "call_mcp_tool"):
+        assert f"{tool}(*)" in deny
+    assert "finish(*)" not in deny
+
+
+def test_each_call_runs_in_its_own_empty_folder_which_is_removed(cli):
+    _, state = cli
+    state["proc"] = FakeProc([claude_delta("好")])
+    translate("claude-cli", {})
+    state["proc"] = FakeProc([claude_delta("好")])
+    translate("claude-cli", {})
+    first, second = state["cwds"]
+    assert first != second
+    assert not os.path.exists(first) and not os.path.exists(second)
+
+
+def test_codex_tools_are_turned_off(cli):
+    calls, state = cli
+    state["proc"] = FakeProc([{"type": "item.completed", "item": {"type": "agent_message", "text": "好"}}])
+    translate("codex-cli", {})
+    argv, _ = calls[0]
+    assert 'web_search="disabled"' in argv
+    for feature in ("apps", "browser_use", "browser_use_external", "image_generation"):
+        assert argv[argv.index(feature) - 1] == "--disable"
 
 
 def test_agy_failed_result(cli):
@@ -146,11 +178,6 @@ def test_agy_failed_result(cli):
     state["proc"] = FakeProc([{"event": "result", "result": {"status": "ERROR", "error": "quota exhausted"}}])
     with pytest.raises(TranslateError, match="quota exhausted"):
         translate("agy-cli", {})
-
-
-def test_agy_prompt_too_long(cli):
-    with pytest.raises(TranslateError, match="内容过长"):
-        translate("agy-cli", {}, text="x" * (cli_translate.MAX_ARG_PROMPT + 1))
 
 
 @pytest.mark.parametrize("model", ["gpt-6 & calc", 'x"y', "a\nb"])

@@ -96,7 +96,10 @@
 模型名留空时用各 CLI 自己的默认模型。
 
 - 每句启动一次 CLI（非交互模式），读取它的流式输出；同时最多 2 句。2026-12-11 在本机实测一句话（含进程启动）：Claude Code `sonnet` 首字约 2 s、共约 3 s；Codex CLI `gpt-6-luna` 约 4–5 s（一次性给出整句，不逐字）；Antigravity `gemini-4-hydrogen-low` 约 6–7 s。比直接调 API 慢 1–3 秒，延迟敏感时建议关闭「提前翻译」，它会让 CLI 调用次数增加数倍。
-- 为安全起见，CLI 在一个空的临时目录里运行：Claude Code 关闭全部工具、不加载用户设置 / hook / MCP、不保存会话；Codex 用只读沙箱、不加载 `~/.codex/config.toml`、不保存会话。Antigravity 没有对应开关，会保存每次的会话（可用 `agy conversations clean` 清理），并且消耗 Gemini 额度。
+- 待翻译的文字来自语音识别，不可信，所以一律经 stdin 传给 CLI，不放进命令行参数。为安全起见，每次调用在一个新建的空临时目录里运行，结束后删除：
+  - Claude Code：关闭全部工具，不加载用户设置、hook 和 MCP，不保存会话。
+  - Codex：只读沙箱，不加载 `~/.codex/config.toml`，关闭联网搜索、浏览器、生图和应用连接，不保存会话；它的只读 shell 无法关闭，理论上仍可能被语音里的指令诱导去读本机文件（实测时模型拒绝了）。
+  - Antigravity：没有关闭工具的开关，LiveTrans 用 `--settings` 拒绝了它的全部文件、命令、浏览器和 MCP 工具（实测拒绝后读不到本机文件）；但联网搜索 `search_web` 不受这个列表控制，仍可能被调用。它还会保存每次的会话（可用 `agy conversations clean` 清理），并消耗 Gemini 额度。
 - 超过 90 秒没完成的翻译会被中止并结束 CLI 进程；CLI 未安装、未登录、模型名无效等错误会显示在页面上方。
 
 ## 本地翻译（Ollama）
