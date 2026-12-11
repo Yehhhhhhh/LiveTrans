@@ -5,9 +5,11 @@ The CLI runs in non-interactive mode with streamed JSON output. It signs in with
 allows, and keeps no session files where it can. The text to translate comes from speech
 recognition and is not trusted: it always goes through stdin, never the command line.
 
-Claude Code and Antigravity stay running and take one sentence after another (cli_session).
-Codex CLI has no such mode and is started for each translation (run_cli): about 4-5 s per short
-sentence with gpt-6-luna at effort low (Windows 11, 2026-12-11), process start included.
+All three stay running and take one sentence after another (cli_session): Claude Code and
+Antigravity in stream-json mode, Codex CLI as its experimental app server. When the app server
+can't be made safe (see codex_mcp_servers_off), Codex is started for each translation instead
+(run_cli, `codex exec`): about 4-5 s per short sentence with gpt-6-luna at effort low (Windows 11,
+2026-12-11), process start included.
 """
 
 from __future__ import annotations
@@ -21,8 +23,10 @@ import subprocess
 import sys
 import tempfile
 import threading
+import tomllib
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
+from pathlib import Path
 
 from translate import TranslateError
 
@@ -32,6 +36,9 @@ CLI_TIMEOUT = 90.0
 STDERR_TAIL = 400
 
 EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+
+# Sent to a running CLI whose conversation has grown long (see cli_session).
+COMPACT_PROMPT = "/compact 只保留：课程主题、已确定的术语及其译法、说话人的用语习惯。不要保留逐句的原文和译文。"
 
 
 @dataclass(frozen=True)
@@ -43,10 +50,8 @@ class CliProvider:
     # A CLI started once per translation (run_cli): (config, system, user) -> (args, stdin text).
     build: Callable[[dict, str, str], tuple[list[str], str | None]] | None = None
     # A CLI that stays running and takes one message after another (cli_session.CliPool):
-    # (config, system) -> args, (system, user) -> one stdin line, and the event that ends a turn.
-    session_args: Callable[[dict, str], list[str]] | None = None
-    session_message: Callable[[str, str], str] | None = None
-    turn_end: Callable[[dict], bool] | None = None
+    # (config, system) -> (args, protocol for one running process), or None to use build instead.
+    session: Callable[[dict, str], tuple[list[str], SessionProtocol] | None] | None = None
 
 
 def _effort(config: dict) -> str:
@@ -83,11 +88,6 @@ def claude_args(config: dict, system: str) -> list[str]:
     if effort := _effort(config):
         args += ["--effort", effort]
     return args
-
-
-def claude_session_args(config: dict, system: str) -> list[str]:
-    # One stream-json user message per line on stdin, one turn each, until stdin closes.
-    return claude_args(config, system) + ["--input-format", "stream-json"]
 
 
 def claude_message(system: str, user: str) -> str:
@@ -209,25 +209,206 @@ def parse_agy(event: dict) -> str | None:
     return None
 
 
+class SessionProtocol:
+    """How one running CLI takes messages on stdin and answers on stdout (see cli_session).
+
+    The default: one stream-json line per message, no state (Claude Code, Antigravity)."""
+
+    def __init__(
+        self,
+        message: Callable[[str], str],
+        compact: str,
+        turn_end: Callable[[dict], bool],
+        parse: Callable[[dict], str | None],
+    ):
+        self._message = message
+        self._compact = compact
+        self._turn_end = turn_end
+        self._parse = parse
+        self.key: tuple = ()  # settings sent over stdin rather than on the command line
+
+    def handshake(self, cwd: str) -> list[str]:
+        """Lines to send once the CLI has started; ready() then tells when it has answered."""
+        return []
+
+    def ready(self, event: dict) -> bool:
+        return True
+
+    def message(self, user: str) -> str:
+        return self._message(user)
+
+    def compact(self) -> str:
+        return self._compact
+
+    def turn_end(self, event: dict) -> bool:
+        return self._turn_end(event)
+
+    def parse(self, event: dict) -> str | None:
+        """A text delta, or None; raises TranslateError on an error."""
+        return self._parse(event)
+
+    def check(self, event: dict) -> None:
+        """Raise TranslateError on an event that means the session must not be used any more."""
+
+    def respond(self, event: dict) -> str | None:
+        """The answer to a request from the CLI, if the event is one."""
+        return None
+
+
+def claude_session(config: dict, system: str) -> tuple[list[str], SessionProtocol]:
+    # One stream-json user message per line on stdin, one turn each, until stdin closes.
+    args = claude_args(config, system) + ["--input-format", "stream-json"]
+    proto = SessionProtocol(
+        lambda user: claude_message(system, user),
+        claude_message("", COMPACT_PROMPT),
+        lambda e: e.get("type") == "result",
+        parse_claude,
+    )
+    return args, proto
+
+
+def agy_session(config: dict, system: str) -> tuple[list[str], SessionProtocol]:
+    proto = SessionProtocol(
+        lambda user: agy_message(system, user),
+        agy_message("", COMPACT_PROMPT),  # no instructions in front, or it isn't a command
+        lambda e: e.get("event") == "result",
+        parse_agy,
+    )
+    return agy_args(config), proto
+
+
+# Codex's app server (experimental): JSON-RPC over stdin/stdout, one thread per process.
+# Unlike `codex exec` it has no --ignore-user-config, so the user's ~/.codex/config.toml is loaded:
+# its MCP servers (mail, calendar...) are switched off one by one by name, the other tools by
+# feature flag. Should an MCP server start anyway, the session is stopped (CodexProtocol.check).
+CODEX_FEATURES_OFF = (
+    "apps", "browser_use", "browser_use_external", "computer_use", "image_generation", "hooks",
+    "plugins", "remote_plugin", "shell_tool", "multi_agent", "in_app_browser", "goals", "memories",
+)
+CODEX_MCP_NAME = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+def codex_mcp_servers_off() -> list[str] | None:
+    """-c options that switch off every MCP server in the user's Codex config; None if that can't
+    be done safely (a name that can't be written as a bare key, a config that doesn't parse)."""
+    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    try:
+        with open(home / "config.toml", "rb") as f:
+            servers = tomllib.load(f).get("mcp_servers") or {}
+    except FileNotFoundError:
+        return []
+    except (OSError, tomllib.TOMLDecodeError):
+        return None
+    if not isinstance(servers, dict) or not all(CODEX_MCP_NAME.match(n) for n in servers):
+        return None
+    return [a for n in servers for a in ("-c", f"mcp_servers.{n}.enabled=false")]
+
+
+class CodexProtocol(SessionProtocol):
+    def __init__(self, model: str, effort: str, system: str):
+        self.model, self.effort, self.system = model, effort, system
+        self.key = (model, effort, system)
+        self.thread_id = ""
+        self._next_id = 0
+        self._waiting = 0  # id of the request whose error would end the turn
+
+    def _request(self, method: str, params: dict) -> str:
+        self._next_id += 1
+        self._waiting = self._next_id
+        return json.dumps({"jsonrpc": "2.0", "id": self._next_id, "method": method, "params": params}, ensure_ascii=False) + "\n"
+
+    def handshake(self, cwd: str) -> list[str]:
+        params = {
+            "cwd": cwd,
+            "ephemeral": True,  # keep no session files
+            "sandbox": "read-only",
+            "approvalPolicy": "never",
+            "baseInstructions": self.system,  # in place of Codex's own instructions
+        }
+        if self.model:
+            params["model"] = self.model
+        init = self._request("initialize", {"clientInfo": {"name": "livetrans", "version": "1"}})
+        initialized = json.dumps({"jsonrpc": "2.0", "method": "initialized"}) + "\n"
+        return [init, initialized, self._request("thread/start", params)]
+
+    def ready(self, event: dict) -> bool:
+        self.parse(event)  # raises on an error
+        if event.get("id") == self._waiting and "method" not in event:
+            self.thread_id = ((event.get("result") or {}).get("thread") or {}).get("id") or ""
+            if not self.thread_id:
+                raise TranslateError("Codex：没有返回会话编号")
+            return True
+        return False
+
+    def message(self, user: str) -> str:
+        params = {"threadId": self.thread_id, "input": [{"type": "text", "text": user}]}
+        if self.effort:
+            params["effort"] = self.effort
+        return self._request("turn/start", params)
+
+    def compact(self) -> str:
+        return self._request("thread/compact/start", {"threadId": self.thread_id})
+
+    def turn_end(self, event: dict) -> bool:
+        if event.get("method") == "turn/completed":
+            return True
+        return event.get("id") == self._waiting and "error" in event and "method" not in event
+
+    def parse(self, event: dict) -> str | None:
+        method = event.get("method")
+        if method == "item/agentMessage/delta":
+            return (event.get("params") or {}).get("delta") or None
+        if method == "turn/completed":
+            turn = (event.get("params") or {}).get("turn") or {}
+            if turn.get("status") not in ("completed", None):
+                err = (turn.get("error") or {}).get("message") or turn.get("status")
+                raise TranslateError(f"Codex：{str(err)[:300]}")
+        elif method is None and "error" in event:
+            err = event.get("error") or {}
+            raise TranslateError(f"Codex：{str(err.get('message') if isinstance(err, dict) else err)[:300]}")
+        return None
+
+    def check(self, event: dict) -> None:
+        # Every MCP server in the user's config was switched off: one starting means one got past.
+        if event.get("method") == "mcpServer/startupStatus/updated":
+            name = (event.get("params") or {}).get("name")
+            raise TranslateError(f"Codex 启动了 MCP 服务器 {name}，为安全已停止；请检查 ~/.codex/config.toml")
+
+    def respond(self, event: dict) -> str | None:
+        if "id" in event and event.get("method"):
+            # Approvals and the like: refuse (with approvals off there should be none).
+            reply = {"jsonrpc": "2.0", "id": event["id"], "error": {"code": -32601, "message": "not supported"}}
+            return json.dumps(reply) + "\n"
+        return None
+
+
+def codex_session(config: dict, system: str) -> tuple[list[str], SessionProtocol] | None:
+    model = _model(config)
+    mcp_off = codex_mcp_servers_off()
+    if mcp_off is None:
+        return None  # `codex exec --ignore-user-config` once per translation instead
+    args = ["app-server", "-c", 'web_search="disabled"', "-c", 'sandbox_mode="read-only"', "-c", 'approval_policy="never"']
+    for feature in CODEX_FEATURES_OFF:
+        args += ["--disable", feature]
+    return args + mcp_off, CodexProtocol(model, _effort(config), system)
+
+
 PROVIDERS: dict[str, CliProvider] = {
     "claude-cli": CliProvider(
         "Claude Code", "claude", parse_claude,
         "未找到 claude 命令，请先安装 Claude Code 并登录",
-        session_args=claude_session_args,
-        session_message=claude_message,
-        turn_end=lambda e: e.get("type") == "result",
+        session=claude_session,
     ),
     "codex-cli": CliProvider(
         "Codex CLI", "codex", parse_codex,
         "未找到 codex 命令，请先安装 Codex CLI 并登录",
         build=build_codex,
+        session=codex_session,
     ),
     "agy-cli": CliProvider(
         "Antigravity", "agy", parse_agy,
         "未找到 agy 命令，请先安装 Antigravity CLI 并登录",
-        session_args=lambda config, system: agy_args(config),
-        session_message=agy_message,
-        turn_end=lambda e: e.get("event") == "result",
+        session=agy_session,
     ),
 }
 

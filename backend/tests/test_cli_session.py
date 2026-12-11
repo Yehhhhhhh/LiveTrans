@@ -237,7 +237,7 @@ def test_long_conversation_is_compacted(cli, monkeypatch):
     assert len(procs) == 1
     texts = [text_of(m) for m in procs[0].messages]
     assert texts[0].endswith("uno") and texts[2].endswith("due")
-    assert texts[1] == cli_session.COMPACT_PROMPT
+    assert texts[1] == cli_translate.COMPACT_PROMPT
 
 
 def test_agy_compact_message_has_no_system_prompt(cli, monkeypatch):
@@ -384,3 +384,186 @@ def test_batch_wrapper_is_refused(monkeypatch):
     monkeypatch.setattr(cli_translate.shutil, "which", lambda exe: f"C:/npm/{exe}.CMD")
     with pytest.raises(TranslateError, match="批处理脚本"):
         run(lambda t: tr(t, "agy-cli"))
+
+
+# ---------------------------------------------------------------- Codex app server (JSON-RPC)
+
+
+def codex_server(text="好", turn=None):
+    """reply() for a fake `codex app-server`: turn(msg, proc) may return the events of a turn."""
+
+    def reply(msg, p):
+        method, mid = msg.get("method"), msg.get("id")
+        if method == "initialize":
+            return [{"id": mid, "result": {"userAgent": "fake"}}]
+        if method == "initialized":
+            return []
+        if method == "thread/start":
+            return [{"id": mid, "result": {"thread": {"id": "thread-1"}}}, {"method": "thread/started", "params": {}}]
+        if method == "thread/compact/start":
+            return [{"id": mid, "result": {}}, {"method": "turn/completed", "params": {"turn": {"status": "completed"}}}]
+        if method == "turn/start":
+            if turn is not None:
+                return turn(msg, p)
+            return [
+                {"id": mid, "result": {"turn": {"id": "turn-1"}}},
+                {"method": "turn/started", "params": {}},
+                {"method": "item/reasoning/textDelta", "params": {"delta": "thinking"}},
+                *({"method": "item/agentMessage/delta", "params": {"delta": c}} for c in text),
+                {"method": "turn/completed", "params": {"turn": {"status": "completed"}}},
+            ]
+        return []
+
+    return reply
+
+
+@pytest.fixture
+def codex_home(tmp_path, monkeypatch):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    (tmp_path / "config.toml").write_text(
+        'model = "x"\n[mcp_servers.gmail-personal]\ncommand = "node"\n[mcp_servers.node_repl]\nurl = "http://x"\n',
+        encoding="utf-8",
+    )
+    return tmp_path
+
+
+def test_codex_app_server_session(cli, codex_home):
+    procs, argvs, state = cli
+    state["reply"] = codex_server("你好")
+
+    async def go(t):
+        return [
+            await tr(t, "codex-cli", {"model": "gpt-6-luna", "effort": "low"}, text="-x --y", context=[{"src": "prima", "tgt": "第一"}]),
+            await tr(t, "codex-cli", {"model": "gpt-6-luna", "effort": "low"}, text="due"),
+        ]
+
+    assert run(go) == ["你好", "你好"]
+    assert len(procs) == 1
+    argv = argvs[0]
+    assert argv[:2] == ["C:/bin/codex.exe", "app-server"]
+    for feature in ("shell_tool", "apps", "plugins", "hooks", "computer_use", "browser_use", "image_generation"):
+        assert argv[argv.index(feature) - 1] == "--disable"
+    assert "mcp_servers.gmail-personal.enabled=false" in argv and "mcp_servers.node_repl.enabled=false" in argv
+    assert 'web_search="disabled"' in argv
+    assert not any("-x --y" in a for a in argv)
+    msgs = procs[0].messages
+    assert [m.get("method") for m in msgs] == ["initialize", "initialized", "thread/start", "turn/start", "turn/start"]
+    start = msgs[2]["params"]
+    assert start["ephemeral"] is True and start["sandbox"] == "read-only" and start["approvalPolicy"] == "never"
+    assert start["model"] == "gpt-6-luna"
+    assert "同声传译员" in start["baseInstructions"]
+    assert start["cwd"] == state["cwds"][0]
+    turn = msgs[3]["params"]
+    assert turn["threadId"] == "thread-1" and turn["effort"] == "low"
+    assert turn["input"][0]["text"].endswith("-x --y") and "原文：prima" in turn["input"][0]["text"]
+
+
+def test_codex_mcp_server_starting_stops_the_session(cli, codex_home):
+    procs, _, state = cli
+
+    def turn(msg, p):
+        return [
+            {"id": msg["id"], "result": {}},
+            {"method": "mcpServer/startupStatus/updated", "params": {"name": "gmail-personal", "status": "starting"}},
+            {"method": "item/agentMessage/delta", "params": {"delta": "好"}},
+            {"method": "turn/completed", "params": {"turn": {"status": "completed"}}},
+        ]
+
+    state["reply"] = codex_server(turn=turn)
+    with pytest.raises(TranslateError, match="MCP 服务器 gmail-personal"):
+        run(lambda t: tr(t, "codex-cli"))
+    assert procs[0].killed
+
+
+def test_codex_requests_are_refused(cli, codex_home):
+    procs, _, state = cli
+
+    def turn(msg, p):
+        if any(m.get("id") == 99 for m in p.messages):
+            return []
+        return [
+            {"id": msg["id"], "result": {}},
+            {"id": 99, "method": "item/commandExecution/requestApproval", "params": {"command": "type secret.txt"}},
+            {"method": "item/agentMessage/delta", "params": {"delta": "好"}},
+            {"method": "turn/completed", "params": {"turn": {"status": "completed"}}},
+        ]
+
+    state["reply"] = codex_server(turn=turn)
+    assert run(lambda t: tr(t, "codex-cli")) == "好"
+    answer = next(m for m in procs[0].messages if m.get("id") == 99)
+    assert "error" in answer and "result" not in answer
+
+
+def test_codex_failed_turn_keeps_the_session(cli, codex_home):
+    procs, _, state = cli
+    failed = [True]
+
+    def turn(msg, p):
+        if failed.pop() if failed else False:
+            return [{"id": msg["id"], "result": {}}, {"method": "turn/completed", "params": {"turn": {"status": "failed", "error": {"message": "usage limit reached"}}}}]
+        return [{"id": msg["id"], "result": {}}, {"method": "item/agentMessage/delta", "params": {"delta": "好"}}, {"method": "turn/completed", "params": {"turn": {"status": "completed"}}}]
+
+    state["reply"] = codex_server(turn=turn)
+
+    async def go(t):
+        with pytest.raises(TranslateError, match="Codex：usage limit reached"):
+            await tr(t, "codex-cli")
+        return await tr(t, "codex-cli")
+
+    assert run(go) == "好"
+    assert len(procs) == 1
+
+
+def test_codex_thread_start_error(cli, codex_home):
+    procs, _, state = cli
+    base = codex_server()
+
+    def reply(msg, p):
+        if msg.get("method") == "thread/start":
+            return [{"id": msg["id"], "error": {"code": -1, "message": "model not found"}}]
+        return base(msg, p)
+
+    state["reply"] = reply
+    with pytest.raises(TranslateError, match="Codex：model not found"):
+        run(lambda t: tr(t, "codex-cli", {"model": "nope"}))
+    assert procs[0].killed
+
+
+def test_codex_compaction(cli, codex_home, monkeypatch):
+    procs, _, state = cli
+    monkeypatch.setattr(cli_session, "COMPACT_CHARS", 1)
+    state["reply"] = codex_server()
+
+    async def go(t):
+        await tr(t, "codex-cli")
+        while len(procs[0].messages) < 5:
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.05)
+        return await tr(t, "codex-cli")
+
+    assert run(go) == "好"
+    assert [m.get("method") for m in procs[0].messages][3:] == ["turn/start", "thread/compact/start", "turn/start"]
+
+
+@pytest.mark.parametrize("config", ['[mcp_servers."my server"]\ncommand = "x"\n', "not = [toml"])
+def test_codex_config_that_cant_be_made_safe_uses_codex_exec(cli, codex_home, monkeypatch, config):
+    procs, _, _ = cli
+    (codex_home / "config.toml").write_text(config, encoding="utf-8")
+    assert cli_translate.codex_session({}, "system") is None
+    seen = []
+
+    async def run_cli(provider_id, config, system, user):
+        seen.append(provider_id)
+        yield "好"
+
+    monkeypatch.setattr(cli_translate, "run_cli", run_cli)
+    assert run(lambda t: tr(t, "codex-cli")) == "好"
+    assert seen == ["codex-cli"] and not procs
+
+
+def test_codex_without_config_file(cli, tmp_path, monkeypatch):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "missing"))
+    _, argvs, state = cli
+    state["reply"] = codex_server()
+    assert run(lambda t: tr(t, "codex-cli")) == "好"
+    assert argvs[0][1] == "app-server" and not any("mcp_servers" in a for a in argvs[0])

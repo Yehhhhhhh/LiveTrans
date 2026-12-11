@@ -1,15 +1,17 @@
-"""Claude Code and Antigravity kept running between sentences (see cli_translate for the CLIs).
+"""AI CLIs kept running between sentences (see cli_translate for the CLIs themselves).
 
-Starting a CLI costs 1-3 s per sentence. Here a CLI stays running and gets one stream-json message
-per sentence on stdin, so only the first sentence waits for the start (measured 2026-12-11, one
-short sentence after the first: Claude Code sonnet about 1-3 s, Antigravity hydrogen-low about
-2 s, against 2-3 s and 4-7 s with a fresh process each time).
+Starting a CLI costs 1-3 s per sentence. Here a CLI stays running and gets one message per
+sentence on stdin, so only the first sentence waits for the start. Claude Code and Antigravity
+take stream-json messages; Codex CLI runs its (experimental) app server, spoken to in JSON-RPC.
+Measured 2026-12-11, one short sentence after the first (first text / whole sentence): Claude Code
+sonnet about 0.6-1 s / 1 s, Antigravity hydrogen-low about 2 s / 2 s, Codex gpt-6-luna about
+0.6 s / 0.8 s, against 2-3 s, 4-7 s and 4-5 s with a fresh process each time.
 
 A running CLI keeps the conversation, which grows with every sentence. Once the text sent and
-received since the last compaction passes COMPACT_CHARS, the session is told to /compact (both
-CLIs have the command) and keeps only the course topic and the terms settled so far. Every
-message still carries its own context and glossary, so no translation depends on what the summary
-kept.
+received since the last compaction passes COMPACT_CHARS, the session is compacted (/compact for
+Claude Code and Antigravity, thread/compact/start for Codex), keeping the course topic and the
+terms settled so far. Every message still carries its own context and glossary, so no
+translation depends on what the summary kept.
 
 Sessions are pooled per CLI and settings: final translations run two at a time and live drafts
 next to them, so up to POOL_SIZE sessions run side by side. A session left idle for IDLE_TIMEOUT
@@ -24,15 +26,14 @@ import json
 import subprocess
 import tempfile
 import threading
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 
 import cli_translate as ct
 from translate import TranslateError
 
-# Characters sent and received since the last compaction (or the start) that trigger /compact.
+# Characters sent and received since the last compaction (or the start) that trigger compaction.
 COMPACT_CHARS = 30_000
 COMPACT_TIMEOUT = 120.0
-COMPACT_PROMPT = "/compact 只保留：课程主题、已确定的术语及其译法、说话人的用语习惯。不要保留逐句的原文和译文。"
 # Sessions per CLI and settings.
 POOL_SIZE = 3
 # Seconds a session may sit unused before it is stopped.
@@ -44,9 +45,10 @@ class _Exited(Exception):
 
 
 class _Session:
-    def __init__(self, provider_id: str, key: tuple) -> None:
+    def __init__(self, provider_id: str, key: tuple, proto: ct.SessionProtocol) -> None:
         self.provider = ct.PROVIDERS[provider_id]
         self.key = key
+        self.proto = proto
         self.loop = asyncio.get_running_loop()
         self.queue: asyncio.Queue = asyncio.Queue()
         self.stderr = bytearray()
@@ -99,16 +101,29 @@ class _Session:
         threading.Thread(target=read_stdout, daemon=True).start()
         self.stderr_thread.start()
 
+    async def open(self, deadline: float) -> None:
+        """Send the protocol's opening lines and wait until the CLI is ready for messages."""
+        lines = self.proto.handshake(self.workdir.name)
+        if not lines:
+            return
+        for line in lines:
+            await self.send(line)
+        while not self.proto.ready(await self.event(deadline)):
+            pass
+
     @property
     def alive(self) -> bool:
         return not self.closed and self.proc is not None and self.proc.poll() is None
 
     def discard_pending(self) -> None:
-        """Drop lines left over from an earlier turn (an EOF is kept)."""
+        """Drop lines left over from an earlier turn (an EOF is kept, and checked ones still are)."""
         while not self.queue.empty():
-            if self.queue.get_nowait() is None:
+            line = self.queue.get_nowait()
+            if line is None:
                 self.queue.put_nowait(None)
                 return
+            if (event := _decode(line)) is not None:
+                self.proto.check(event)
 
     async def send(self, line: str) -> None:
         def write() -> None:
@@ -121,8 +136,9 @@ class _Session:
             raise _Exited() from e
         self.chars += len(line)
 
-    async def next_event(self, deadline: float) -> dict:
-        """The next JSON event; TimeoutError past the deadline, _Exited once the CLI has exited."""
+    async def event(self, deadline: float) -> dict:
+        """The next JSON event (requests from the CLI are answered on the way); TimeoutError past
+        the deadline, _Exited once the CLI has exited."""
         while True:
             remaining = deadline - self.loop.time()
             if remaining <= 0:
@@ -131,13 +147,14 @@ class _Session:
             if line is None:
                 self.queue.put_nowait(None)  # later reads see the exit too
                 raise _Exited()
-            line = line.decode("utf-8", "replace").strip()
-            if not line.startswith("{"):
+            event = _decode(line)
+            if event is None:
                 continue
-            try:
-                return json.loads(line)
-            except ValueError:
+            self.proto.check(event)  # raises on something that must stop the session
+            if (answer := self.proto.respond(event)) is not None:
+                await self.send(answer)
                 continue
+            return event
 
     async def stderr_tail(self) -> str:
         if self.stderr_thread is not None:
@@ -153,6 +170,17 @@ class _Session:
             self.workdir.cleanup()
 
 
+def _decode(line: bytes) -> dict | None:
+    line = line.decode("utf-8", "replace").strip()
+    if not line.startswith("{"):
+        return None  # not an event (e.g. a warning printed to stdout)
+    try:
+        event = json.loads(line)
+    except ValueError:
+        return None
+    return event if isinstance(event, dict) else None
+
+
 class CliPool:
     """Running CLI sessions, reused from one translation to the next."""
 
@@ -166,28 +194,36 @@ class CliPool:
         """Yield the translation's text deltas, as cli_translate.run_cli does."""
         provider = ct.PROVIDERS[provider_id]
         exe = ct.find_exe(provider)
-        args = provider.session_args(config, system)
-        key = (provider_id, exe, tuple(args))
-        message = provider.session_message(system, user)
+        spec = provider.session(config, system)
+        if spec is None:  # can't run this one safely as a session: a process per translation
+            async for delta in ct.run_cli(provider_id, config, system, user):
+                yield delta
+            return
+        args, proto = spec
+        key = (provider_id, exe, tuple(args), proto.key)
+
+        def make() -> ct.SessionProtocol:
+            return provider.session(config, system)[1]
+
         loop = asyncio.get_running_loop()
         deadline = loop.time() + ct.CLI_TIMEOUT
 
         for attempt in range(2):
-            session = await self._acquire(provider_id, key, exe, args, deadline)
+            session = await self._acquire(provider_id, key, exe, args, make, deadline)
             reused = session.turns > 0
-            session.discard_pending()
             got_text = False
             sent = False
             ended = False
             exited = False
             try:
-                await session.send(message)
+                session.discard_pending()
+                await session.send(session.proto.message(user))
                 sent = True
                 session.turns += 1
                 while True:
-                    event = await session.next_event(deadline)
-                    ended = provider.turn_end(event)
-                    delta = provider.parse(event)  # raises on an error result
+                    event = await session.event(deadline)
+                    ended = session.proto.turn_end(event)
+                    delta = session.proto.parse(event)  # raises on an error
                     if delta:
                         got_text = True
                         session.chars += len(delta)
@@ -200,8 +236,8 @@ class CliPool:
                 self._discard(session)
                 raise TranslateError(f"{provider.name} 超过 {int(ct.CLI_TIMEOUT)} 秒没有完成翻译") from None
             except TranslateError:
-                # An error result ends the turn and leaves the session usable; any other error
-                # leaves it in an unknown state.
+                # An error that ends the turn leaves the session usable; any other leaves it in an
+                # unknown state.
                 if ended:
                     self._release(session)
                 else:
@@ -236,7 +272,15 @@ class CliPool:
 
     # ------------------------------------------------------------------ sessions
 
-    async def _acquire(self, provider_id: str, key: tuple, exe: str, args: list[str], deadline: float) -> _Session:
+    async def _acquire(
+        self,
+        provider_id: str,
+        key: tuple,
+        exe: str,
+        args: list[str],
+        make: Callable[[], ct.SessionProtocol],
+        deadline: float,
+    ) -> _Session:
         loop = asyncio.get_running_loop()
         while True:
             changed = self._changed
@@ -252,10 +296,7 @@ class CliPool:
                     s.busy = True
                     return s
             if sum(s.key == key for s in self._sessions) < POOL_SIZE:
-                s = _Session(provider_id, key)
-                s.start(exe, args)
-                self._sessions.append(s)
-                return s
+                return await self._new_session(provider_id, key, exe, args, make(), deadline)
             remaining = deadline - loop.time()
             if remaining <= 0:
                 raise TranslateError(f"{ct.PROVIDERS[provider_id].name} 超过 {int(ct.CLI_TIMEOUT)} 秒没有空闲会话")
@@ -263,6 +304,27 @@ class CliPool:
                 await asyncio.wait_for(changed.wait(), remaining)
             except TimeoutError:
                 pass
+
+    async def _new_session(
+        self, provider_id: str, key: tuple, exe: str, args: list[str], proto: ct.SessionProtocol, deadline: float
+    ) -> _Session:
+        s = _Session(provider_id, key, proto)
+        s.start(exe, args)
+        self._sessions.append(s)
+        name = s.provider.name
+        try:
+            await s.open(deadline)
+        except TimeoutError:
+            self._discard(s)
+            raise TranslateError(f"{name} 超过 {int(ct.CLI_TIMEOUT)} 秒没有启动完成") from None
+        except _Exited:
+            err = await s.stderr_tail()
+            self._discard(s)
+            raise TranslateError(f"{name} 启动后退出" + (f"：{err}" if err else "")) from None
+        except BaseException:
+            self._discard(s)
+            raise
+        return s
 
     def _notify(self) -> None:
         self._changed.set()
@@ -305,9 +367,9 @@ class CliPool:
     async def _drain(self, session: _Session, deadline: float) -> None:
         """Read the rest of a turn nobody waits for any more, then free the session."""
         try:
-            while not session.provider.turn_end(await session.next_event(deadline)):
+            while not session.proto.turn_end(await session.event(deadline)):
                 pass
-        except (TimeoutError, _Exited):
+        except (TimeoutError, _Exited, TranslateError):
             self._discard(session)
             return
         except asyncio.CancelledError:
@@ -318,14 +380,15 @@ class CliPool:
     async def _compact(self, session: _Session) -> None:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + COMPACT_TIMEOUT
-        provider = session.provider
+        proto = session.proto
         try:
             session.discard_pending()
-            await session.send(provider.session_message("", COMPACT_PROMPT))
+            await session.send(proto.compact())
             while True:
-                event = await session.next_event(deadline)
-                if provider.turn_end(event):
-                    provider.parse(event)  # raises if the compaction failed
+                event = await session.event(deadline)
+                ended = proto.turn_end(event)
+                proto.parse(event)  # raises if the compaction failed
+                if ended:
                     break
         except (TimeoutError, _Exited, TranslateError):
             self._discard(session)  # the next translation starts a new one

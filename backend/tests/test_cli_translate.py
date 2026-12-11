@@ -1,6 +1,7 @@
-"""Codex CLI, started once per translation, with the CLI process replaced by a fake.
+"""Codex CLI started once per translation (`codex exec`), with the CLI process replaced by a fake.
 
-Claude Code and Antigravity stay running between translations: see test_cli_session.py.
+That is the fallback when the app server can't be made safe; the running sessions are tested in
+test_cli_session.py.
 """
 
 import asyncio
@@ -48,6 +49,9 @@ def cli(monkeypatch):
 
     monkeypatch.setattr(cli_translate, "_spawn", spawn)
     monkeypatch.setattr(cli_translate, "_kill_tree", lambda proc: setattr(proc, "killed", True))
+    # The MCP servers in the user's Codex config can't all be switched off: `codex exec` per
+    # translation instead of the app server.
+    monkeypatch.setattr(cli_translate, "codex_mcp_servers_off", lambda: None)
     return calls, state
 
 

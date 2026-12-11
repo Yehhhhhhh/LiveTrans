@@ -161,8 +161,8 @@ class Translator:
         from cli_translate import PROVIDERS, run_cli
 
         if provider in PROVIDERS:
-            if PROVIDERS[provider].session_args is None:
-                return run_cli(provider, config, system, user)  # Codex: a new process each time
+            if PROVIDERS[provider].session is None:
+                return run_cli(provider, config, system, user)
             if self._cli_pool is None:
                 from cli_session import CliPool
 
