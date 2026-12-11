@@ -1,0 +1,386 @@
+"""Claude Code and Antigravity kept running between translations, with the CLI replaced by a fake."""
+
+import asyncio
+import io
+import json
+import os
+import threading
+
+import pytest
+
+import cli_session
+import cli_translate
+from translate import TranslateError, Translator
+
+
+def claude_delta(text):
+    return {"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": text}}}
+
+
+def claude_reply(*parts):
+    return [{"type": "system", "subtype": "init"}, *map(claude_delta, parts), {"type": "result", "is_error": False}]
+
+
+def agy_reply(*parts):
+    steps = [{"event": "step_update", "step_update": {"step_type": "agent_response", "text_delta": p}} for p in parts]
+    return [*steps, {"event": "result", "result": {"status": "SUCCESS"}}]
+
+
+class FakeCli:
+    """A running CLI: each stdin line is a message; reply(message, process) gives the events to
+    print for it (None: exit)."""
+
+    def __init__(self, reply, stderr=b""):
+        self.reply = reply
+        r, w = os.pipe()
+        self.stdout = os.fdopen(r, "rb")
+        self._out = os.fdopen(w, "wb")
+        self.stderr = io.BytesIO(stderr)
+        self.stdin = self
+        self.messages = []
+        self.code = None
+        self.pid = 4242
+        self.killed = False
+        self._lock = threading.Lock()
+
+    # stdin
+    def write(self, data):
+        if self.code is not None:
+            raise BrokenPipeError
+        for line in data.decode("utf-8").splitlines():
+            msg = json.loads(line)
+            self.messages.append(msg)
+            events = self.reply(msg, self)
+            if events is None:
+                self.exit(1)
+                return
+            self.emit(events)
+
+    def flush(self):
+        pass
+
+    def close(self):
+        self.exit(0)
+
+    def emit(self, events):
+        with self._lock:
+            if self.code is None:
+                self._out.write(b"".join(json.dumps(e, ensure_ascii=False).encode() + b"\n" for e in events))
+                self._out.flush()
+
+    def exit(self, code):
+        with self._lock:
+            if self.code is None:
+                self.code = code
+                self._out.close()
+
+    def poll(self):
+        return self.code
+
+    def wait(self, timeout=None):
+        return self.code
+
+
+def text_of(msg):
+    return msg["message"]["content"]
+
+
+@pytest.fixture
+def cli(monkeypatch):
+    """Fake CLIs: state["reply"] answers messages; returns (spawned FakeClis, argv list, state)."""
+    procs, argvs = [], []
+    state = {"reply": lambda msg, proc: claude_reply("你好"), "cwds": []}
+    monkeypatch.setattr(cli_translate.shutil, "which", lambda exe: f"C:/bin/{exe}.exe")
+
+    def spawn(argv, stdin_text, cwd):
+        assert stdin_text == ""  # stdin stays open for the messages
+        assert os.path.isdir(cwd) and not os.listdir(cwd)
+        state["cwds"].append(cwd)
+        argvs.append(argv)
+        proc = FakeCli(lambda msg, p: state["reply"](msg, p), state.get("stderr", b""))
+        procs.append(proc)
+        return proc
+
+    def kill(proc):
+        proc.killed = True
+        proc.exit(-9)
+
+    monkeypatch.setattr(cli_translate, "_spawn", spawn)
+    monkeypatch.setattr(cli_translate, "_kill_tree", kill)
+    return procs, argvs, state
+
+
+def run(coro_fn):
+    """Run coro_fn(translator) with a Translator that is closed afterwards."""
+
+    async def go():
+        t = Translator()
+        try:
+            return await coro_fn(t)
+        finally:
+            await t.close()
+
+    return asyncio.run(go())
+
+
+def tr(t, provider="claude-cli", config=None, text="ciao", context=()):
+    return t.translate(provider, config or {}, text, list(context), [])
+
+
+def test_claude_session_args_and_message(cli):
+    procs, argvs, _ = cli
+    out = run(lambda t: tr(t, config={"model": "sonnet", "effort": "low"}, text='-x "y"', context=[{"src": "prima", "tgt": "第一"}]))
+    assert out == "你好"
+    argv = argvs[0]
+    assert argv[0] == "C:/bin/claude.exe"
+    assert argv[argv.index("--input-format") + 1] == "stream-json"
+    assert argv[argv.index("--output-format") + 1] == "stream-json"
+    assert argv[argv.index("--model") + 1] == "sonnet"
+    assert argv[argv.index("--effort") + 1] == "low"
+    assert argv[argv.index("--tools") + 1] == ""
+    assert "--no-session-persistence" in argv
+    assert "同声传译员" in argv[argv.index("--system-prompt") + 1]
+    msg = procs[0].messages[0]
+    assert msg["type"] == "user" and msg["message"]["role"] == "user"
+    assert text_of(msg).endswith('-x "y"') and "原文：prima" in text_of(msg)
+    assert not any("-x \"y\"" in a for a in argv)
+
+
+def test_one_process_serves_one_translation_after_another(cli):
+    procs, _, state = cli
+    state["reply"] = lambda msg, p: claude_reply("译文", str(len(p.messages)))
+
+    async def go(t):
+        return [await tr(t, text="uno"), await tr(t, text="due"), await tr(t, text="tre")]
+
+    assert run(go) == ["译文1", "译文2", "译文3"]
+    assert len(procs) == 1
+    assert [text_of(m)[-3:] for m in procs[0].messages] == ["uno", "due", "tre"]
+
+
+def test_agy_session(cli):
+    procs, argvs, state = cli
+    state["reply"] = lambda msg, p: agy_reply("那么，", "很低。\n")
+    out = run(lambda t: tr(t, "agy-cli", {"model": "gemini-4-hydrogen-low"}, text="-allora --model y"))
+    assert out == "那么，很低。"
+    argv = argvs[0]
+    assert argv[0] == "C:/bin/agy.exe"
+    assert "-p=" in argv and "--print-timeout" not in argv
+    assert argv[argv.index("--input-format") + 1] == "stream-json"
+    assert argv[argv.index("--model") + 1] == "gemini-4-hydrogen-low"
+    assert not any("allora" in a for a in argv)
+    deny = json.loads(argv[argv.index("--settings") + 1])["permissions"]["deny"]
+    for tool in ("read_file", "view_file", "write_to_file", "run_command", "read_url_content", "call_mcp_tool"):
+        assert f"{tool}(*)" in deny
+    assert "finish(*)" not in deny
+    msg = procs[0].messages[0]
+    assert msg["event"] == "user" and msg["message"]["role"] == "user"
+    assert text_of(msg).startswith("你是一名专业的同声传译员") and text_of(msg).endswith("-allora --model y")
+
+
+def test_parallel_translations_get_sessions_of_their_own(cli, monkeypatch):
+    procs, _, state = cli
+    monkeypatch.setattr(cli_session, "POOL_SIZE", 2)
+    gate = threading.Event()
+
+    def reply(msg, p):
+        # Answer only once both sessions have a message: they really run side by side.
+        def later():
+            gate.wait(5)
+            p.emit(claude_reply(text_of(msg)[-1]))
+
+        if len(procs) == 2:
+            gate.set()
+        threading.Thread(target=later, daemon=True).start()
+        return []
+
+    state["reply"] = reply
+
+    async def go(t):
+        return await asyncio.gather(tr(t, text="a"), tr(t, text="b"))
+
+    assert sorted(run(go)) == ["a", "b"]
+    assert len(procs) == 2
+
+
+def test_a_full_pool_waits_for_a_free_session(cli, monkeypatch):
+    procs, _, state = cli
+    monkeypatch.setattr(cli_session, "POOL_SIZE", 1)
+    state["reply"] = lambda msg, p: claude_reply(text_of(msg)[-1])
+
+    async def go(t):
+        return await asyncio.gather(tr(t, text="a"), tr(t, text="b"), tr(t, text="c"))
+
+    assert run(go) == ["a", "b", "c"]
+    assert len(procs) == 1
+
+
+def test_long_conversation_is_compacted(cli, monkeypatch):
+    procs, _, state = cli
+    monkeypatch.setattr(cli_session, "COMPACT_CHARS", 1)
+
+    def reply(msg, p):
+        if text_of(msg).startswith("/compact"):
+            return [{"type": "system", "subtype": "compact_boundary"}, {"type": "result", "is_error": False}]
+        return claude_reply("好")
+
+    state["reply"] = reply
+
+    async def go(t):
+        await tr(t, text="uno")
+        while len(procs[0].messages) < 2:  # compaction runs after the turn
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.05)
+        await tr(t, text="due")
+
+    run(go)
+    assert len(procs) == 1
+    texts = [text_of(m) for m in procs[0].messages]
+    assert texts[0].endswith("uno") and texts[2].endswith("due")
+    assert texts[1] == cli_session.COMPACT_PROMPT
+
+
+def test_agy_compact_message_has_no_system_prompt(cli, monkeypatch):
+    procs, _, state = cli
+    monkeypatch.setattr(cli_session, "COMPACT_CHARS", 1)
+    state["reply"] = lambda msg, p: agy_reply("" if text_of(msg).startswith("/compact") else "好")
+
+    async def go(t):
+        await tr(t, "agy-cli")
+        while len(procs[0].messages) < 2:
+            await asyncio.sleep(0.01)
+
+    run(go)
+    assert text_of(procs[0].messages[1]).startswith("/compact")
+
+
+def test_failed_compaction_replaces_the_session(cli, monkeypatch):
+    procs, _, state = cli
+    monkeypatch.setattr(cli_session, "COMPACT_CHARS", 1)
+
+    def reply(msg, p):
+        if text_of(msg).startswith("/compact"):
+            return [{"type": "result", "is_error": True, "result": "compact failed"}]
+        return claude_reply("好")
+
+    state["reply"] = reply
+
+    async def go(t):
+        await tr(t)
+        while not procs[0].killed:
+            await asyncio.sleep(0.01)
+        await tr(t)
+
+    run(go)
+    assert len(procs) == 2 and procs[0].killed
+
+
+def test_a_translation_given_up_is_read_to_its_end_and_the_session_kept(cli):
+    procs, _, state = cli
+    state["reply"] = lambda msg, p: claude_reply("你", "好") if text_of(msg).endswith("uno") else claude_reply("二")
+
+    async def go(t):
+        gen = t.translate_stream("claude-cli", {}, "uno", [], [])
+        first = await gen.__anext__()
+        await gen.aclose()  # the client went away
+        await asyncio.sleep(0.1)  # the rest of the reply is read in the background
+        return first, await tr(t, text="due")
+
+    assert run(go) == ("你", "二")
+    assert len(procs) == 1
+
+
+def test_timeout_stops_the_session(cli, monkeypatch):
+    procs, _, state = cli
+    monkeypatch.setattr(cli_translate, "CLI_TIMEOUT", 0.2)
+    state["reply"] = lambda msg, p: []  # never answers
+    with pytest.raises(TranslateError, match="超过 0 秒"):
+        run(tr)
+    assert procs[0].killed
+
+
+def test_cli_exiting_mid_turn_quotes_stderr(cli):
+    procs, _, state = cli
+    state["stderr"] = b"Error: not logged in\n"
+    state["reply"] = lambda msg, p: None
+    with pytest.raises(TranslateError, match="Claude Code 意外退出：Error: not logged in"):
+        run(tr)
+    assert len(procs) == 1
+
+
+def test_a_session_that_exited_while_idle_is_replaced(cli):
+    procs, _, state = cli
+
+    async def go(t):
+        first = await tr(t, text="uno")
+        procs[0].exit(1)  # e.g. the CLI crashed between sentences
+        await asyncio.sleep(0.05)
+        state["reply"] = lambda msg, p: claude_reply("二")
+        return first, await tr(t, text="due")
+
+    assert run(go) == ("你好", "二")
+    assert len(procs) == 2
+
+
+def test_error_result_keeps_the_session(cli):
+    procs, _, state = cli
+    state["reply"] = lambda msg, p: [{"type": "result", "is_error": True, "result": "Overloaded"}]
+
+    async def go(t):
+        with pytest.raises(TranslateError, match="Claude Code：Overloaded"):
+            await tr(t)
+        state["reply"] = lambda msg, p: claude_reply("好")
+        return await tr(t)
+
+    assert run(go) == "好"
+    assert len(procs) == 1
+
+
+def test_no_text_is_an_error(cli):
+    _, _, state = cli
+    state["reply"] = lambda msg, p: [{"type": "result", "is_error": False}]
+    with pytest.raises(TranslateError, match="没有返回译文"):
+        run(tr)
+
+
+def test_new_settings_replace_idle_sessions(cli):
+    procs, argvs, _ = cli
+
+    async def go(t):
+        await tr(t, config={"model": "sonnet"})
+        await tr(t, config={"model": "opus"})
+
+    run(go)
+    assert len(procs) == 2
+    assert argvs[1][argvs[1].index("--model") + 1] == "opus"
+    assert procs[0].killed
+
+
+def test_idle_session_is_stopped(cli, monkeypatch):
+    procs, _, _ = cli
+    monkeypatch.setattr(cli_session, "IDLE_TIMEOUT", 0.05)
+
+    async def go(t):
+        await tr(t)
+        await asyncio.sleep(1.3)  # the check runs IDLE_TIMEOUT + 1 s after the last use
+        return procs[0].killed
+
+    assert run(go)
+
+
+def test_closing_the_translator_stops_sessions_and_removes_their_folders(cli):
+    procs, _, state = cli
+    run(tr)
+    assert procs[0].killed
+    assert not os.path.exists(state["cwds"][0])
+
+
+def test_model_that_looks_like_an_option_is_refused(cli):
+    with pytest.raises(TranslateError, match="模型名无效"):
+        run(lambda t: tr(t, config={"model": "--dangerously-skip-permissions"}))
+
+
+def test_batch_wrapper_is_refused(monkeypatch):
+    monkeypatch.setattr(cli_translate.shutil, "which", lambda exe: f"C:/npm/{exe}.CMD")
+    with pytest.raises(TranslateError, match="批处理脚本"):
+        run(lambda t: tr(t, "agy-cli"))

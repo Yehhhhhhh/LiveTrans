@@ -1,15 +1,13 @@
 """Translation through a locally installed AI CLI: Claude Code, Codex CLI or Antigravity (agy).
 
-Each translation starts the CLI once in non-interactive mode and reads its streamed JSON output.
-The CLI signs in with its own account (no API key passes through LiveTrans), runs in a fresh empty
-folder with as few tools as it allows, and keeps no session where it can. The text to translate
-comes from speech recognition and is not trusted: it always goes through stdin, never the command
-line.
+The CLI runs in non-interactive mode with streamed JSON output. It signs in with its own account
+(no API key passes through LiveTrans), runs in an empty folder of its own with as few tools as it
+allows, and keeps no session files where it can. The text to translate comes from speech
+recognition and is not trusted: it always goes through stdin, never the command line.
 
-Measured on Windows 11 (2026-12-11), one short sentence, process start included: Claude Code
-(sonnet) about 2-3 s, Codex CLI (gpt-6-luna, effort low) about 4-5 s, Antigravity
-(gemini-4-hydrogen-low) about 6-7 s. A long-running process per CLI would save the start-up time,
-but each one keeps a conversation that grows with every sentence, so every call starts afresh.
+Claude Code and Antigravity stay running and take one sentence after another (cli_session).
+Codex CLI has no such mode and is started for each translation (run_cli): about 4-5 s per short
+sentence with gpt-6-luna at effort low (Windows 11, 2026-12-11), process start included.
 """
 
 from __future__ import annotations
@@ -40,9 +38,15 @@ EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 class CliProvider:
     name: str  # shown in error messages
     exe: str  # command looked up on PATH
-    build: Callable[[dict, str, str], tuple[list[str], str | None]]  # -> (args, stdin text)
     parse: Callable[[dict], str | None]  # one JSON line -> text delta (None: nothing to show)
     install_hint: str
+    # A CLI started once per translation (run_cli): (config, system, user) -> (args, stdin text).
+    build: Callable[[dict, str, str], tuple[list[str], str | None]] | None = None
+    # A CLI that stays running and takes one message after another (cli_session.CliPool):
+    # (config, system) -> args, (system, user) -> one stdin line, and the event that ends a turn.
+    session_args: Callable[[dict, str], list[str]] | None = None
+    session_message: Callable[[str, str], str] | None = None
+    turn_end: Callable[[dict], bool] | None = None
 
 
 def _effort(config: dict) -> str:
@@ -62,7 +66,7 @@ def _model(config: dict) -> str:
     return model
 
 
-def build_claude(config: dict, system: str, user: str) -> tuple[list[str], str | None]:
+def claude_args(config: dict, system: str) -> list[str]:
     args = [
         "-p",
         "--output-format", "stream-json",
@@ -78,7 +82,17 @@ def build_claude(config: dict, system: str, user: str) -> tuple[list[str], str |
         args += ["--model", model]
     if effort := _effort(config):
         args += ["--effort", effort]
-    return args, user
+    return args
+
+
+def claude_session_args(config: dict, system: str) -> list[str]:
+    # One stream-json user message per line on stdin, one turn each, until stdin closes.
+    return claude_args(config, system) + ["--input-format", "stream-json"]
+
+
+def claude_message(system: str, user: str) -> str:
+    # The system prompt was given at start (--system-prompt).
+    return json.dumps({"type": "user", "message": {"role": "user", "content": user}}, ensure_ascii=False) + "\n"
 
 
 def parse_claude(event: dict) -> str | None:
@@ -155,21 +169,26 @@ AGY_TOOLS = (
 AGY_SETTINGS = json.dumps({"permissions": {"deny": [f"{t}(*)" for t in AGY_TOOLS]}})
 
 
-def build_agy(config: dict, system: str, user: str) -> tuple[list[str], str | None]:
-    # The prompt goes through stdin as one stream-json message; "-p=" (empty) turns on print mode.
+def agy_args(config: dict) -> list[str]:
+    # Messages go through stdin in stream-json; "-p=" (empty) turns on print mode.
     args = [
         "--input-format", "stream-json",
         "--output-format", "stream-json",
         "-p=",
         "--settings", AGY_SETTINGS,
-        "--print-timeout", f"{int(CLI_TIMEOUT)}s",
     ]
     if model := _model(config):
         args += ["--model", model]
     if effort := _effort(config):
         args += ["--effort", effort]
-    message = {"event": "user", "message": {"role": "user", "content": f"{system}\n\n{user}"}}
-    return args, json.dumps(message, ensure_ascii=False) + "\n"
+    return args
+
+
+def agy_message(system: str, user: str) -> str:
+    # No system prompt option: the instructions go first in every message.
+    content = f"{system}\n\n{user}" if system else user
+    message = {"event": "user", "message": {"role": "user", "content": content}}
+    return json.dumps(message, ensure_ascii=False) + "\n"
 
 
 def parse_agy(event: dict) -> str | None:
@@ -192,18 +211,36 @@ def parse_agy(event: dict) -> str | None:
 
 PROVIDERS: dict[str, CliProvider] = {
     "claude-cli": CliProvider(
-        "Claude Code", "claude", build_claude, parse_claude,
+        "Claude Code", "claude", parse_claude,
         "未找到 claude 命令，请先安装 Claude Code 并登录",
+        session_args=claude_session_args,
+        session_message=claude_message,
+        turn_end=lambda e: e.get("type") == "result",
     ),
     "codex-cli": CliProvider(
-        "Codex CLI", "codex", build_codex, parse_codex,
+        "Codex CLI", "codex", parse_codex,
         "未找到 codex 命令，请先安装 Codex CLI 并登录",
+        build=build_codex,
     ),
     "agy-cli": CliProvider(
-        "Antigravity", "agy", build_agy, parse_agy,
+        "Antigravity", "agy", parse_agy,
         "未找到 agy 命令，请先安装 Antigravity CLI 并登录",
+        session_args=lambda config, system: agy_args(config),
+        session_message=agy_message,
+        turn_end=lambda e: e.get("event") == "result",
     ),
 }
+
+
+def find_exe(provider: CliProvider) -> str:
+    exe = shutil.which(provider.exe)
+    if exe is None:
+        raise TranslateError(provider.install_hint)
+    if exe.lower().endswith((".cmd", ".bat")):
+        # A batch wrapper (e.g. from npm) runs through cmd.exe, which would interpret characters
+        # of the prompt on the command line: only start real executables.
+        raise TranslateError(f"{provider.name} 是批处理脚本（{os.path.basename(exe)}），不支持；请安装原生版本（.exe）")
+    return exe
 
 
 def _kill_tree(proc: subprocess.Popen) -> None:
@@ -245,15 +282,9 @@ def _spawn(argv: list[str], stdin_text: str | None, cwd: str) -> subprocess.Pope
 
 
 async def run_cli(provider_id: str, config: dict, system: str, user: str) -> AsyncIterator[str]:
-    """Yield the translation's text deltas as the CLI streams them."""
+    """Start the CLI for one translation (Codex) and yield its text deltas as it streams them."""
     provider = PROVIDERS[provider_id]
-    exe = shutil.which(provider.exe)
-    if exe is None:
-        raise TranslateError(provider.install_hint)
-    if exe.lower().endswith((".cmd", ".bat")):
-        # A batch wrapper (e.g. from npm) runs through cmd.exe, which would interpret characters
-        # of the prompt on the command line: only start real executables.
-        raise TranslateError(f"{provider.name} 是批处理脚本（{os.path.basename(exe)}），不支持；请安装原生版本（.exe）")
+    exe = find_exe(provider)
     args, stdin_text = provider.build(config, system, user)
 
     loop = asyncio.get_running_loop()

@@ -118,11 +118,14 @@ class Translator:
         # (base, model) of a Gemini model -> index into GEMINI_EFFORTS of the level it accepts
         # (len(GEMINI_EFFORTS): none of them, send no reasoning_effort).
         self._gemini_effort: dict[tuple[str, str], int] = {}
+        self._cli_pool = None  # cli_session.CliPool, made on first use
 
     async def close(self) -> None:
         await self.http.aclose()
         for c in self._claude_clients.values():
             await c.close()
+        if self._cli_pool is not None:
+            await self._cli_pool.close()
 
     async def translate(
         self,
@@ -154,11 +157,17 @@ class Translator:
             return self._openai(config, system, user)
         if provider == "ollama":
             return self._ollama(config, system, user)
-        # Imported here: cli_translate imports TranslateError from this module.
+        # Imported here: cli_translate and cli_session import TranslateError from this module.
         from cli_translate import PROVIDERS, run_cli
 
         if provider in PROVIDERS:
-            return run_cli(provider, config, system, user)
+            if PROVIDERS[provider].session_args is None:
+                return run_cli(provider, config, system, user)  # Codex: a new process each time
+            if self._cli_pool is None:
+                from cli_session import CliPool
+
+                self._cli_pool = CliPool()
+            return self._cli_pool.run(provider, config, system, user)
         raise TranslateError(f"未知服务商：{provider}")
 
     @staticmethod
