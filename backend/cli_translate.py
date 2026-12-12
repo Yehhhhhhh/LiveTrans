@@ -6,7 +6,8 @@ allows, and keeps no session files where it can. The text to translate comes fro
 recognition and is not trusted: it always goes through stdin, never the command line.
 
 All three stay running and take one sentence after another (cli_session): Claude Code and
-Antigravity in stream-json mode, Codex CLI as its experimental app server. When the app server
+Antigravity in stream-json mode, Codex CLI as its experimental app server (with a new conversation
+every CODEX_THREAD_TURNS sentences and a lean model catalog, to use fewer tokens). When the app server
 can't be made safe (see codex_mcp_servers_off), Codex is started for each translation instead
 (run_cli, `codex exec`): about 4-5 s per short sentence with gpt-6-luna at effort low (Windows 11,
 2026-12-11), process start included.
@@ -231,6 +232,7 @@ class SessionProtocol:
         self._parse = parse
         self.key: tuple = ()  # settings sent over stdin rather than on the command line
         self.waits = False  # True: wait for ready() before the first message, even with no handshake
+        self.compacts = True  # False: each sentence starts a new conversation, nothing to compact
 
     def handshake(self, cwd: str) -> list[str]:
         """Lines to send once the CLI has started; ready() then tells when it has answered."""
@@ -323,8 +325,66 @@ def agy_session(config: dict, system: str) -> tuple[list[str], SessionProtocol]:
 CODEX_FEATURES_OFF = (
     "apps", "browser_use", "browser_use_external", "computer_use", "image_generation", "hooks",
     "plugins", "remote_plugin", "shell_tool", "multi_agent", "in_app_browser", "goals", "memories",
+    "view_image",
 )
 CODEX_MCP_NAME = re.compile(r"^[A-Za-z0-9_-]+$")
+
+# What Codex puts in front of every sentence besides our instructions: tool descriptions, the
+# list of skills, multi-agent instructions. With gpt-6-luna that came to about 6,700 input tokens
+# a sentence, of which our instructions and the sentence were about 800 (measured 2026-12-12,
+# codex-cli 0.174.0). Most of it follows from the model's entry in Codex's model catalog
+# ("tool_mode": "code_mode_only" adds an `exec` tool, "multi_agent_version" the sub-agent tools),
+# which no feature flag switches off; a catalog of our own without them (codex_lean_catalog), the
+# skill list left out and the image viewer off brought it to about 1,700. Set with -c rather than
+# --enable/--disable: a key a later Codex doesn't know is ignored with a warning, while an unknown
+# --enable stops it from starting.
+CODEX_LEAN_OPTIONS = (
+    "features.skip_host_skill_discovery=true",  # no list of the user's own skills
+    "features.omit_skill_descriptions=true",
+    "skills.bundled.enabled=false",
+    "include_collaboration_mode_instructions=false",
+    "tools.view_image=false",  # it could show the model an image file from this computer
+)
+# Fields of a model catalog entry that add tools a translation doesn't need, and their values in
+# the catalog of our own.
+CODEX_LEAN_MODEL = {
+    "tool_mode": None,  # "code_mode_only": an `exec` tool
+    "multi_agent_version": None,  # sub-agent tools
+    "experimental_supported_tools": [],
+    "apply_patch_tool_type": None,  # apply_patch (no -c option switches it off; it couldn't write in
+    # the read-only sandbox anyway)
+}
+
+_lean_catalog: dict = {}  # source path, its mtime and the catalog written from it
+
+
+def codex_lean_catalog() -> str | None:
+    """A copy of Codex's own model catalog (models_cache.json) without the fields in
+    CODEX_LEAN_MODEL, for -c model_catalog_json; None if there is no catalog to copy. Only costs
+    tokens if missing: the tools it removes have nothing to work with in the session anyway."""
+    src = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "models_cache.json"
+    try:
+        mtime = src.stat().st_mtime
+        if _lean_catalog.get("src") == (src, mtime) and Path(_lean_catalog["path"]).is_file():
+            return _lean_catalog["path"]
+        with open(src, encoding="utf-8") as f:
+            models = json.load(f).get("models")
+        if not isinstance(models, list) or not models or not all(isinstance(m, dict) for m in models):
+            return None
+        lean = {"models": [m | CODEX_LEAN_MODEL for m in models]}
+        if "dir" not in _lean_catalog:
+            # One folder for the backend's lifetime; a stale copy is replaced when Codex updates
+            # its catalog.
+            _lean_catalog["dir"] = tempfile.TemporaryDirectory(prefix="livetrans-codex-", ignore_cleanup_errors=True)
+        path = os.path.join(_lean_catalog["dir"].name, "models.json")
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(lean, f, ensure_ascii=False)
+        os.replace(tmp, path)
+    except (OSError, ValueError, AttributeError):
+        return None
+    _lean_catalog.update(src=(src, mtime), path=path)
+    return path
 
 
 def codex_mcp_servers_off() -> list[str] | None:
@@ -343,16 +403,31 @@ def codex_mcp_servers_off() -> list[str] | None:
     return [a for n in servers for a in ("-c", f"mcp_servers.{n}.enabled=false")]
 
 
+# Sentences per Codex conversation. Measured 2026-12-12 (gpt-6-luna, effort low, six sentences
+# each): a sentence in a running conversation took 1.4 s (median), one in a new conversation 2.6 s
+# (1.9 s with the conversation started 3 s before); each sentence adds about 115 input tokens to
+# the ones after it in the same conversation. Ten: about 2,300 tokens a sentence on average, one
+# slower sentence in ten.
+CODEX_THREAD_TURNS = 10
+
+
 class CodexProtocol(SessionProtocol):
     def __init__(self, model: str, effort: str, system: str):
         self.model, self.effort, self.system = model, effort, system
         self.key = (model, effort, system)
         self.waits = True
+        # Every CODEX_THREAD_TURNS sentences a new conversation (thread) starts in the same process,
+        # in place of compacting: each request carries its own context, so the conversation so far
+        # only adds tokens to every sentence (and keeps text injected into one sentence around).
+        self.compacts = False
         self.thread_id = ""
         self.cwd = ""
         self._next_id = 0
         self._waiting = 0  # id of the request whose error would end the turn
         self._config_read = 0  # id of the config/read request
+        self._thread_start = 0  # id of the latest thread/start request
+        self._turns = 0  # turns in the current thread
+        self._pending: str | None = None  # the sentence waiting for its new thread
 
     def _request(self, method: str, params: dict) -> str:
         self._next_id += 1
@@ -392,7 +467,7 @@ class CodexProtocol(SessionProtocol):
             return "设置未生效：" + "、".join(wrong)
         return ""
 
-    def _thread_start(self) -> str:
+    def _start_thread(self) -> str:
         params = {
             "cwd": self.cwd,
             "ephemeral": True,  # keep no session files
@@ -402,7 +477,9 @@ class CodexProtocol(SessionProtocol):
         }
         if self.model:
             params["model"] = self.model
-        return self._request("thread/start", params)
+        line = self._request("thread/start", params)
+        self._thread_start = self._next_id
+        return line
 
     def ready(self, event: dict) -> bool | str:
         self.parse(event)  # raises on an error
@@ -414,18 +491,30 @@ class CodexProtocol(SessionProtocol):
         if self._waiting == self._config_read:
             if reason := self.verify(result.get("config")):
                 raise SessionUnsafe(f"Codex app-server 不够安全（{reason}）")
-            return self._thread_start()
+            return self._start_thread()
         thread = result.get("thread")
         self.thread_id = thread.get("id") if isinstance(thread, dict) else ""
         if not self.thread_id or not isinstance(self.thread_id, str):
             raise TranslateError("Codex：没有返回会话编号")
         return True
 
-    def message(self, user: str) -> str:
+    def _turn(self, user: str) -> str:
+        self._turns += 1
         params = {"threadId": self.thread_id, "input": [{"type": "text", "text": user}]}
         if self.effort:
             params["effort"] = self.effort
         return self._request("turn/start", params)
+
+    def message(self, user: str) -> str:
+        if self._turns < CODEX_THREAD_TURNS:
+            return self._turn(user)
+        # The thread is let go (unloaded once unused) and a new one started; respond() sends the
+        # sentence once it is there. thread/start is the request whose error ends the turn.
+        release = self._request("thread/unsubscribe", {"threadId": self.thread_id})
+        self.thread_id = ""
+        self._turns = 0
+        self._pending = user
+        return release + self._start_thread()
 
     def compact(self) -> str:
         return self._request("thread/compact/start", {"threadId": self.thread_id})
@@ -447,6 +536,8 @@ class CodexProtocol(SessionProtocol):
                     err = err.get("message")
                 raise TranslateError(f"Codex：{str(err or turn.get('status'))[:300]}")
         elif method is None and "error" in event:
+            if event.get("id") not in (None, self._waiting):
+                return None  # a request nothing waits on (thread/unsubscribe): no matter
             err = event.get("error") or {}
             raise TranslateError(f"Codex：{str(err.get('message') if isinstance(err, dict) else err)[:300]}")
         return None
@@ -458,6 +549,13 @@ class CodexProtocol(SessionProtocol):
             raise TranslateError(f"Codex 启动了 MCP 服务器 {name}，为安全已停止；请检查 ~/.codex/config.toml")
 
     def respond(self, event: dict) -> str | None:
+        if self._pending is not None and event.get("id") == self._thread_start and "result" in event:
+            thread = (event.get("result") or {}).get("thread")
+            self.thread_id = thread.get("id") if isinstance(thread, dict) else ""
+            if not self.thread_id or not isinstance(self.thread_id, str):
+                raise TranslateError("Codex：没有返回会话编号")
+            user, self._pending = self._pending, None
+            return self._turn(user)
         if "id" in event and event.get("method"):
             # Approvals and the like: refuse (with approvals off there should be none).
             reply = {"jsonrpc": "2.0", "id": event["id"], "error": {"code": -32601, "message": "not supported"}}
@@ -473,6 +571,10 @@ def codex_session(config: dict, system: str) -> tuple[list[str], SessionProtocol
     args = ["app-server", "-c", 'web_search="disabled"', "-c", 'sandbox_mode="read-only"', "-c", 'approval_policy="never"']
     for feature in CODEX_FEATURES_OFF:
         args += ["--disable", feature]
+    for option in CODEX_LEAN_OPTIONS:
+        args += ["-c", option]
+    if catalog := codex_lean_catalog():
+        args += ["-c", f"model_catalog_json={json.dumps(catalog)}"]  # a TOML string: quotes, \ escaped
     return args + mcp_off, CodexProtocol(model, _effort(config), system)
 
 

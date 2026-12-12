@@ -421,7 +421,10 @@ def codex_server(text="好", turn=None, config=None):
         if method == "config/read":
             return [{"id": mid, "result": {"config": config or safe_codex_config()}}]
         if method == "thread/start":
-            return [{"id": mid, "result": {"thread": {"id": "thread-1"}}}, {"method": "thread/started", "params": {}}]
+            n = sum(m.get("method") == "thread/start" for m in p.messages)
+            return [{"id": mid, "result": {"thread": {"id": f"thread-{n}"}}}, {"method": "thread/started", "params": {}}]
+        if method == "thread/unsubscribe":
+            return [{"id": mid, "result": {"status": "unsubscribed"}}]
         if method == "thread/compact/start":
             return [{"id": mid, "result": {}}, {"method": "turn/completed", "params": {"turn": {"status": "completed"}}}]
         if method == "turn/start":
@@ -449,7 +452,8 @@ def codex_home(tmp_path, monkeypatch):
     return tmp_path
 
 
-def test_codex_app_server_session(cli, codex_home):
+def test_codex_app_server_session(cli, codex_home, monkeypatch):
+    monkeypatch.setattr(cli_translate, "CODEX_THREAD_TURNS", 1)
     procs, argvs, state = cli
     state["reply"] = codex_server("你好")
 
@@ -469,7 +473,14 @@ def test_codex_app_server_session(cli, codex_home):
     assert 'web_search="disabled"' in argv
     assert not any("-x --y" in a for a in argv)
     msgs = procs[0].messages
-    assert [m.get("method") for m in msgs] == ["initialize", "initialized", "config/read", "thread/start", "turn/start", "turn/start"]
+    assert [m.get("method") for m in msgs] == [
+        "initialize", "initialized", "config/read", "thread/start", "turn/start",
+        # The second sentence: a new thread in the same process, the first one let go.
+        "thread/unsubscribe", "thread/start", "turn/start",
+    ]
+    assert msgs[5]["params"] == {"threadId": "thread-1"}
+    assert msgs[6]["params"] == msgs[3]["params"]
+    assert msgs[7]["params"]["threadId"] == "thread-2" and msgs[7]["params"]["input"][0]["text"].endswith("due")
     assert msgs[2]["params"]["cwd"] == state["cwds"][0]
     start = msgs[3]["params"]
     assert start["ephemeral"] is True and start["sandbox"] == "read-only" and start["approvalPolicy"] == "never"
@@ -552,20 +563,65 @@ def test_codex_thread_start_error(cli, codex_home):
     assert procs[0].killed
 
 
-def test_codex_compaction(cli, codex_home, monkeypatch):
+def test_codex_starts_a_new_thread_every_few_sentences_and_never_compacts(cli, codex_home, monkeypatch):
     procs, _, state = cli
     monkeypatch.setattr(cli_session, "COMPACT_CHARS", 1)
+    monkeypatch.setattr(cli_translate, "CODEX_THREAD_TURNS", 2)
     state["reply"] = codex_server()
 
     async def go(t):
-        await tr(t, "codex-cli")
-        while len(procs[0].messages) < 6:
-            await asyncio.sleep(0.01)
+        out = [await tr(t, "codex-cli", text=w) for w in ("uno", "due", "tre", "quattro", "cinque")]
         await asyncio.sleep(0.05)
-        return await tr(t, "codex-cli")
+        return out
 
-    assert run(go) == "好"
-    assert [m.get("method") for m in procs[0].messages][4:] == ["turn/start", "thread/compact/start", "turn/start"]
+    assert run(go) == ["好"] * 5
+    assert len(procs) == 1
+    methods = [m.get("method") for m in procs[0].messages][4:]
+    rotate = ["thread/unsubscribe", "thread/start"]
+    assert methods == ["turn/start"] * 2 + rotate + ["turn/start"] * 2 + rotate + ["turn/start"]
+    turns = [m["params"]["threadId"] for m in procs[0].messages if m.get("method") == "turn/start"]
+    assert turns == ["thread-1", "thread-1", "thread-2", "thread-2", "thread-3"]
+
+
+def test_codex_failing_unsubscribe_doesnt_fail_the_sentence(cli, codex_home, monkeypatch):
+    monkeypatch.setattr(cli_translate, "CODEX_THREAD_TURNS", 1)
+    procs, _, state = cli
+    ok = codex_server()
+
+    def reply(msg, p):
+        if msg.get("method") == "thread/unsubscribe":
+            return [{"id": msg["id"], "error": {"message": "no such thread"}}]
+        return ok(msg, p)
+
+    state["reply"] = reply
+
+    async def go(t):
+        return [await tr(t, "codex-cli", text="uno"), await tr(t, "codex-cli", text="due")]
+
+    assert run(go) == ["好", "好"] and len(procs) == 1
+
+
+def test_codex_new_thread_failing_ends_only_that_sentence(cli, codex_home, monkeypatch):
+    monkeypatch.setattr(cli_translate, "CODEX_THREAD_TURNS", 1)
+    procs, _, state = cli
+    ok = codex_server()
+
+    def reply(msg, p):
+        if msg.get("method") == "thread/start" and any(m.get("method") == "turn/start" for m in p.messages):
+            return [{"id": msg["id"], "error": {"message": "busy"}}]
+        return ok(msg, p)
+
+    state["reply"] = reply
+
+    async def go(t):
+        first = await tr(t, "codex-cli", text="uno")
+        try:
+            await tr(t, "codex-cli", text="due")
+        except TranslateError as e:
+            return first, str(e)
+
+    first, err = run(go)
+    assert first == "好" and "busy" in err
 
 
 @pytest.mark.parametrize("config", ['[mcp_servers."my server"]\ncommand = "x"\n', "not = [toml"])
@@ -848,3 +904,62 @@ def test_reading_stderr_does_not_block_the_event_loop(cli, monkeypatch):
         assert run(go) < 0.5  # the 1 s wait for stderr happened in a thread
     finally:
         os.close(w)
+
+
+# ---------------------------------------------------------------- fewer tokens a sentence
+
+
+def write_models_cache(home, models):
+    (home / "models_cache.json").write_text(json.dumps({"fetched_at": "x", "models": models}), encoding="utf-8")
+
+
+def test_codex_lean_catalog_drops_the_fields_that_add_tools(codex_home):
+    write_models_cache(codex_home, [
+        {"slug": "gpt-6-luna", "tool_mode": "code_mode_only", "multi_agent_version": "v2",
+         "experimental_supported_tools": ["clock"], "context_window": 272000},
+        {"slug": "other", "shell_type": "unified_exec"},
+    ])
+    path = cli_translate.codex_lean_catalog()
+    with open(path, encoding="utf-8") as f:
+        models = json.load(f)["models"]
+    assert models == [
+        {"slug": "gpt-6-luna", "context_window": 272000, **cli_translate.CODEX_LEAN_MODEL},
+        {"slug": "other", "shell_type": "unified_exec", **cli_translate.CODEX_LEAN_MODEL},
+    ]
+    # Unchanged source: the same file, not written again.
+    assert cli_translate.codex_lean_catalog() == path
+
+
+def test_codex_lean_catalog_follows_an_updated_source(codex_home):
+    write_models_cache(codex_home, [{"slug": "a"}])
+    path = cli_translate.codex_lean_catalog()
+    write_models_cache(codex_home, [{"slug": "b"}])
+    src = codex_home / "models_cache.json"
+    os.utime(src, (src.stat().st_atime, src.stat().st_mtime + 10))
+    assert cli_translate.codex_lean_catalog() == path
+    with open(path, encoding="utf-8") as f:
+        assert [m["slug"] for m in json.load(f)["models"]] == ["b"]
+
+
+@pytest.mark.parametrize("content", [None, "not json", '{"models": []}', '{"models": "x"}', '{"models": [1]}', "[]"])
+def test_codex_lean_catalog_none_without_a_usable_source(codex_home, content):
+    if content is not None:
+        (codex_home / "models_cache.json").write_text(content, encoding="utf-8")
+    assert cli_translate.codex_lean_catalog() is None
+
+
+def test_codex_session_starts_lean(codex_home):
+    write_models_cache(codex_home, [{"slug": "gpt-6-luna", "tool_mode": "code_mode_only"}])
+    args, _ = cli_translate.codex_session({}, "system")
+    options = [args[i + 1] for i, a in enumerate(args) if a == "-c"]
+    for option in cli_translate.CODEX_LEAN_OPTIONS:
+        assert option in options
+    catalog = [o for o in options if o.startswith("model_catalog_json=")]
+    assert catalog == [f"model_catalog_json={json.dumps(cli_translate.codex_lean_catalog())}"]
+    assert ["--disable", "view_image"] == args[args.index("view_image") - 1 : args.index("view_image") + 1]
+
+
+def test_codex_session_without_models_cache_still_starts(codex_home):
+    args, _ = cli_translate.codex_session({}, "system")
+    assert not any(a.startswith("model_catalog_json=") for a in args)
+    assert "features.skip_host_skill_discovery=true" in args
