@@ -388,7 +388,7 @@ class CliPool:
     def _release(self, session: _Session) -> None:
         if session.closed:
             return
-        if session.chars >= COMPACT_CHARS:
+        if session.proto.compacts and session.chars >= COMPACT_CHARS:
             self._spawn_task(self._compact(session))  # stays busy until compacted
             return
         session.busy = False
