@@ -618,10 +618,14 @@ def test_codex_new_thread_failing_ends_only_that_sentence(cli, codex_home, monke
         try:
             await tr(t, "codex-cli", text="due")
         except TranslateError as e:
-            return first, str(e)
+            err = str(e)
+        return first, err, await tr(t, "codex-cli", text="tre")
 
-    first, err = run(go)
+    first, err, third = run(go)
     assert first == "好" and "busy" in err
+    # The process left without a thread is stopped; the next sentence gets a new one.
+    assert third == "好" and len(procs) == 2
+    assert [m.get("method") for m in procs[1].messages][-2:] == ["thread/start", "turn/start"]
 
 
 @pytest.mark.parametrize("config", ['[mcp_servers."my server"]\ncommand = "x"\n', "not = [toml"])

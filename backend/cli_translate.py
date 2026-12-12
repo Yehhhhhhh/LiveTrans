@@ -522,6 +522,10 @@ class CodexProtocol(SessionProtocol):
     def turn_end(self, event: dict) -> bool:
         if event.get("method") == "turn/completed":
             return True
+        if self._pending is not None:
+            # A new thread failed to start: the session has no thread any more, so the turn doesn't
+            # end cleanly and the pool stops the process (the next sentence starts a new one).
+            return False
         return event.get("id") == self._waiting and "error" in event and "method" not in event
 
     def parse(self, event: dict) -> str | None:
