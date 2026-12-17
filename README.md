@@ -23,6 +23,30 @@
 - Chrome / Edge 浏览器
 - 翻译三选一：云端 API（OpenAI 兼容接口或 Claude）；本机已安装并登录的 AI 命令行工具（Claude Code、Codex CLI 或 Antigravity）；或本机安装 [Ollama](https://ollama.com/download) 使用本地模型
 
+## 用 AI 编码助手部署（复制 prompt 即可）
+
+本机装有 Claude Code、Codex CLI 等能执行命令的 AI 编码助手时，在一个空文件夹里打开它，把下面整段 prompt 发给它，它会完成下载、安装、启动和检查。API Key 不要交给助手，最后在浏览器页面里自己填。
+
+````text
+请在这台 Windows 电脑上部署 LiveTrans（https://github.com/Yehhhhhhh/LiveTrans），按下面的步骤做，每一步检查结果再继续：
+
+1. 检查环境：Windows 10/11；`git`；Python 3.12（`py -3.12 --version`）；Chrome 或 Edge；用 `nvidia-smi` 看有没有 NVIDIA 显卡（没有也能用，只是识别要用云端 AssemblyAI）。缺 git 或 Python 3.12 时，告诉我缺什么、打算用什么命令安装（例如 `winget install Python.Python.3.12`），等我同意后再装。
+2. 在当前文件夹执行 `git clone https://github.com/Yehhhhhhh/LiveTrans.git`，进入 `LiveTrans`。已经克隆过就 `git pull`。
+3. 安装依赖。不要直接运行 install.bat（它结尾有 pause 会卡住），按它的步骤执行：
+   - `py -3.12 -m venv .venv`（`.venv` 已存在就跳过）
+   - `.venv\Scripts\python -m pip install --upgrade pip`
+   - `.venv\Scripts\python -m pip install -r backend\requirements.lock`；失败时改用 `backend\requirements.txt`。
+   依赖约 1.5GB，可能要几分钟。
+4. 在后台启动后端（不要用 start.bat，它结尾也有 pause）：设置环境变量 `PYTHONIOENCODING=utf-8`，运行 `.venv\Scripts\python backend\server.py`。在中国大陆、之后要用本地 Whisper 的话，再设置 `HF_ENDPOINT=https://hf-mirror.com`。
+5. 等十几秒，用 `curl http://127.0.0.1:8765/api/status` 确认后端已响应，然后在浏览器打开 http://127.0.0.1:8765 。
+6. 汇报每一步的结果。安装或启动失败时，把错误输出给我看，不要自行修改项目代码。
+7. 最后告诉我还要自己做的事：在页面「设置 → 识别 → 识别引擎」填 AssemblyAI 的 API Key 或改选「本地 Whisper」；在「设置 → 翻译」选服务商并填 API Key（或用本机 Ollama / 已登录的 Claude Code、Codex CLI、Antigravity），点「测试翻译」。以后启动直接双击 `start.bat`。
+
+不要替我填写或保存任何 API Key，也不要修改系统设置。
+````
+
+以后启动只需双击 `start.bat`；更新时在项目文件夹里 `git pull`，`backend/requirements.lock` 有变化就重新运行一次 `install.bat`。
+
 ## 安装与启动
 
 1. 双击 `install.bat`：创建 `.venv` 并安装依赖（含 CUDA/cuDNN 运行库，不需要单独装 CUDA，只需 NVIDIA 显卡驱动）。安装的是 `backend/requirements.lock` 中锁定的、测试过的版本，过一段时间重新安装也不会装到不兼容的新版本；锁定版本装不上时（例如 Python 版本不同）会自动改用 `requirements.txt` 中的版本范围。
