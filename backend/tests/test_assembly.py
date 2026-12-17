@@ -249,8 +249,12 @@ def test_queued_audio_is_sent_no_faster_than_it_was_captured(hub, monkeypatch):
         await until(lambda: hub.sockets)
         times = sent_at(hub.sockets[0])
         await until(lambda: hub.sockets[0].chunks == 40)
-        # 2 s of audio at 10x: 0.2 s, less the 0.1 s (of audio) it may run ahead.
-        assert times[-1] - times[0] >= 0.17
+        # 2 s of audio at 10x: 0.2 s, less the 0.1 s (of audio) it may run ahead and the last
+        # 50 ms chunk's own share: at least 0.185 s, checked with some slack. time.monotonic() ticks
+        # every ~15.6 ms on Windows (GetTickCount64): the sender's schedule and these readings
+        # may each be off by one tick, so allow two. A burst would take well under that.
+        tick = time.get_clock_info("monotonic").resolution
+        assert times[-1] - times[0] >= 0.17 - 2 * tick
         s.close()
         await until(lambda: s.done)
 
